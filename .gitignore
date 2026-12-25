@@ -1,0 +1,11 @@
+*.7z
+*.PUP
+dump-original/
+private/
+apk/
+work/
+backup-save/
+nativ/.venv/
+nativ/build/
+nativ/dump
+__pycache__/

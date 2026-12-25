@@ -1,0 +1,11 @@
+# Street Fighter X Tekken (PCSE00005): the game runs at 60 on its own; no hooks needed (checked: menus, tutorial fight).
+NAME = "STREET FIGHTER X TEKKEN"
+ELF = "eboot.bin.elf"
+MODULES = "libc libgxm_es4 libgpu_es4 libfios2 libscemp4"
+SPLIT = "64"              # 490 MB of C: in 64 parts each compile needs about half a GB of memory
+TEST_FRAMES = 600
+# shipped in sce_module/ but not loaded: libult steroid
+
+[versions."1.00"]
+sha256 = "ecd22c016026053d0fa1284e833d16f2354b71270697a684e54b6fc890a66009"
+status = "supported"

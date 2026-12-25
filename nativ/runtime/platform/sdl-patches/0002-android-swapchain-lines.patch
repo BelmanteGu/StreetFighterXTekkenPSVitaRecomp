@@ -1,0 +1,20 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-12-24 12:19:50.845668077 -0400
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-12-24 12:19:50.856125739 -0400
+@@ -4920,6 +4920,17 @@
+         swapchainSupportDetails.capabilities.minImageExtent.height,
+         swapchainSupportDetails.capabilities.maxImageExtent.height);
+ #endif
++#ifdef SDL_PLATFORM_ANDROID
++    // Nativ: images of at most this many lines, in the window's shape; the display hardware scales them to the window
++    {
++        const Uint32 lines = (Uint32)SDL_GetNumberProperty(SDL_GetWindowProperties(windowData->window), "nativ.swapchain_lines", 0);
++        const Uint32 fullWidth = windowData->width, fullHeight = windowData->height;
++        if (lines >= 240 && fullHeight > lines && fullWidth >= fullHeight) {
++            windowData->width = (fullWidth * lines / fullHeight + 4) & ~7u;
++            windowData->height = lines;
++        }
++    }
++#endif
+ 
+     if (swapchainSupportDetails.capabilities.maxImageCount > 0 &&
+         requestedImageCount > swapchainSupportDetails.capabilities.maxImageCount) {
