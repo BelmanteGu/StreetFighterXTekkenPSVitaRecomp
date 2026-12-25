@@ -13,6 +13,7 @@ Touch controls, a launcher in the game's own look, achievements and cloud saves.
 <img src="https://img.shields.io/badge/graphics-vulkan-E0521B?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=2b2b33" alt="Vulkan">
 <img src="https://img.shields.io/badge/title-PCSE00005-E0521B?style=for-the-badge&labelColor=2b2b33" alt="title">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv2-2ea44f?style=for-the-badge&labelColor=2b2b33" alt="GPLv2"></a>
+<a href="../../releases/latest"><img src="https://img.shields.io/badge/download-0.5-E0521B?style=for-the-badge&labelColor=2b2b33" alt="Download"></a>
 <a href="docs/BUILDING.md"><img src="https://img.shields.io/badge/build-from%20source-1e1a26?style=for-the-badge&labelColor=2b2b33" alt="Build from source"></a>
 <a href="https://www.youtube.com/@belmante"><img src="https://img.shields.io/badge/youtube-Projeto%20Belmante-FF8A1F?style=for-the-badge&logo=youtube&logoColor=white&labelColor=2b2b33" alt="Projeto Belmante on YouTube"></a>
 
@@ -48,6 +49,8 @@ Touch controls, a launcher in the game's own look, achievements and cloud saves.
 
 ## 📊 Status
 
+Tested on a Galaxy A32, a Galaxy S23 and a Galaxy S23 FE.
+
 | | |
 |:---:|---|
 | ✅ | Boots, menus, character select and fights |
@@ -73,7 +76,7 @@ The library in `nativ/runtime/platform/android/stationz` is Station-Z's own clou
 
 ## 📲 Installing
 
-1. Build the APK and its data `.zip` ([docs/BUILDING.md](docs/BUILDING.md)).
+1. Get the APK from [Releases](../../releases/latest) and make the data `.zip` from your copy ([docs/BUILDING.md](docs/BUILDING.md)).
 2. Copy both to the phone and install the APK.
 3. Open the game, choose the `.zip` when it asks and wait for the import.
 
