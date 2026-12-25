@@ -1,0 +1,95 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-12-25 10:46:39.468062165 -0400
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-12-25 10:46:39.506386663 -0400
+@@ -540,6 +540,7 @@
+     bool transitioned;
+     bool markedForDestroy; // so that defrag doesn't double-free
+     VulkanUniformBuffer *uniformBufferForDefrag;
++    bool ring; // Nativ: the app writes only regions no submitted work still reads (created with the name "nativ ring")
+ };
+ 
+ struct VulkanBufferContainer
+@@ -2833,6 +2834,25 @@
+     }
+ }
+ 
++/* Nativ: barriers no wider than the work needs. A tile-based GPU runs vertex work beside the fragment work of the pass
++ * before it, unless a barrier makes the vertex stage wait for those fragments. SDL's do, at every pass: a render target
++ * becomes a texture "for the vertex and fragment stages", and an upload into a buffer waits for every earlier shader
++ * that could read it. NATIV_VK_WIDE_BARRIERS=1: SDL's own. */
++static SDL_AtomicInt nativ_vertex_textures; // a vertex shader that reads a texture exists: the vertex stage waits too
++static bool NATIV_NarrowBarriers(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = SDL_getenv("NATIV_VK_WIDE_BARRIERS");
++        on = !(e && *e && *e != '0');
++    }
++    return on != 0;
++}
++static VkPipelineStageFlags NATIV_TextureReadStages(void)
++{
++    return NATIV_NarrowBarriers() && !SDL_GetAtomicInt(&nativ_vertex_textures) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++}
++
+ static void VULKAN_INTERNAL_BufferMemoryBarrier(
+     VulkanRenderer *renderer,
+     VulkanCommandBuffer *commandBuffer,
+@@ -2864,6 +2884,12 @@
+         &dstStages,
+         &memoryBarrier.dstAccessMask);
+ 
++    if (buffer->ring && destinationUsageMode == VULKAN_BUFFER_USAGE_MODE_COPY_DESTINATION && NATIV_NarrowBarriers()) {
++        // nothing in flight reads what the copy writes: it only follows the copies before it
++        srcStages = VK_PIPELINE_STAGE_TRANSFER_BIT;
++        memoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    }
++
+     renderer->vkCmdPipelineBarrier(
+         commandBuffer->commandBuffer,
+         srcStages,
+@@ -2922,11 +2948,11 @@
+         memoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_SAMPLER) {
+-        srcStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        srcStages = NATIV_TextureReadStages();
+         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_GRAPHICS_STORAGE_READ) {
+-        srcStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        srcStages = NATIV_TextureReadStages();
+         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_COMPUTE_STORAGE_READ) {
+@@ -2959,11 +2985,11 @@
+         memoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_SAMPLER) {
+-        dstStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        dstStages = NATIV_TextureReadStages();
+         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_GRAPHICS_STORAGE_READ) {
+-        dstStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        dstStages = NATIV_TextureReadStages();
+         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_COMPUTE_STORAGE_READ) {
+@@ -4546,6 +4572,7 @@
+     bufferContainer->activeBuffer = buffer;
+     buffer->container = bufferContainer;
+     buffer->containerIndex = 0;
++    buffer->ring = debugName != NULL && SDL_strcmp(debugName, "nativ ring") == 0;
+ 
+     bufferContainer->bufferCapacity = 1;
+     bufferContainer->bufferCount = 1;
+@@ -7102,6 +7129,9 @@
+     }
+     vulkanShader->entrypointName = SDL_strdup(entrypoint);
+     vulkanShader->stage = createinfo->stage;
++    if (createinfo->stage == SDL_GPU_SHADERSTAGE_VERTEX && (createinfo->num_samplers || createinfo->num_storage_textures)) {
++        SDL_SetAtomicInt(&nativ_vertex_textures, 1);
++    }
+     vulkanShader->numSamplers = createinfo->num_samplers;
+     vulkanShader->numStorageTextures = createinfo->num_storage_textures;
+     vulkanShader->numStorageBuffers = createinfo->num_storage_buffers;

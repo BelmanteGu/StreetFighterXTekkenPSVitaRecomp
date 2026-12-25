@@ -1,6 +1,6 @@
 /*
  * Street Fighter X Tekken (PCSE00005): its hooks (runtime/build.py RECOMP_PACK_HOOKS), placed by pack.toml's IHOOKS=.
- * Neither changes what the game does: they are the two places where it waits by reading memory in a loop, which on the
+ * Neither changes what the game does: they are the places where it waits by reading memory in a loop, which on the
  * console costs a core nothing else wanted, and on a phone the battery, the heat and the clock of the cores that work.
  */
 #include "hooks.h"
@@ -25,4 +25,10 @@ void recomp_ihook_sfx_job_wait(Cpu *c, int reg) {
 void recomp_ihook_sfx_movie_audio(Cpu *c, int reg) {
 	(void)reg;
 	if (c->r[0] == 0) usleep(1000);
+}
+/* fn_819263e8, "avPlayer Demux": waits for something to do in steps of 100 us, for as long as the player lives (a whole
+ * fight): 4,500 wake-ups a second and 13% of a core. Steps of 2 ms: a movie's packets are read well ahead of their time. */
+void recomp_ihook_sfx_demux_wait(Cpu *c, int reg) {
+	(void)reg;
+	c->r[0] = 2000;
 }

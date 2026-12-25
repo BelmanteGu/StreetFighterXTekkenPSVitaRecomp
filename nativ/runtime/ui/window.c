@@ -849,11 +849,13 @@ void audio_output(int dev, const void *buf, uint32_t bytes) {
 }
 
 /* the GPU backend's frame: blitted (on the game thread) into one of three RGBA8 textures here, the
- * present loop shows the latest; three so the one being written is never the one being shown */
-static SDL_GPUTexture *gtex[3]; static uint32_t gtw[3], gth[3]; static int gidx = -1, gshow = -1, gnew;
-static uint32_t gtl[3];   /* each one's mip levels (window_present_gpu: more than one when it is over twice the window's size) */
+ * present loop shows the latest; three so the one being written is never the one being shown, and three more for the
+ * pictures of flips still queued (window_keep_gpu) */
+#define NGTEX 6
+static SDL_GPUTexture *gtex[NGTEX]; static uint32_t gtw[NGTEX], gth[NGTEX]; static int gkept[NGTEX]; static SDL_GPUFence *gkept_fence[NGTEX]; static int gidx = -1, gshow = -1, gnew;
+static uint32_t gtl[NGTEX];   /* each one's mip levels (window_present_gpu: more than one when it is over twice the window's size) */
 void window_pixel_size(uint32_t *w, uint32_t *h) { *w = win_pw; *h = win_ph; }
-static uint64_t gready_us[3];   /* when each was handed over (the game's flip, as the GPU backend presents it): RECOMP_LATENCY_LOG */
+static uint64_t gready_us[NGTEX];   /* when each was handed over (the game's flip, as the GPU backend presents it): RECOMP_LATENCY_LOG */
 static int frames_in_flight = 2;
 /* the overlay needs real pixels to blend against, and the GPU-rendered path's frame never otherwise
  * touches the CPU; these two transfer buffers (one each direction -- SDL_GPU's usage hint may pick
@@ -948,10 +950,11 @@ void window_queue_wait(void) {
 		SDL_WaitForGPUFences(gpu, true, &f, 1); SDL_ReleaseGPUFence(gpu, f);
 	}
 }
-void window_present_gpu(void *src, uint32_t w, uint32_t h, int raw) {
-	if (!active || !gpu || !w || !h || w > 16384 || h > 16384) return;
-	pthread_mutex_lock(&lock);
-	int n = (gidx + 1) % 3; if (n == gshow) n = (n + 1) % 3;
+/* (under `lock`) a free slot, with a texture for a frame of w x h; -1 none */
+static int gtex_slot(uint32_t w, uint32_t h) {
+	int n = -1;
+	for (int i = 1; i <= NGTEX && n < 0; i++) { const int k = (gidx + i) % NGTEX; if (k != gidx && k != gshow && !gkept[k]) n = k; }
+	if (n < 0) return -1;
 	/* a frame over twice the window's size (render scale 4x and up on most displays) carries mip levels,
 	 * so the present loop can blit from the level just above the window's size: a linear blit across a
 	 * bigger ratio samples only some of the pixels -- the extra resolution came out as shimmer instead of
@@ -964,6 +967,57 @@ void window_present_gpu(void *src, uint32_t w, uint32_t h, int raw) {
 			.width = w, .height = h, .layer_count_or_depth = 1, .num_levels = levels, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		gtex[n] = SDL_CreateGPUTexture(gpu, &ci); gtw[n] = w; gth[n] = h; gtl[n] = levels;
 	}
+	return gtex[n] ? n : -1;
+}
+static SDL_GPUCommandBuffer *gtex_copy(void *src, int n, uint32_t w, uint32_t h, int raw) {   /* src into the slot: recorded, not submitted */
+	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
+	if (!cmd) return 0;
+	if (raw) {
+		/* raw: an sRGB frame (Killzone's). A blit would decode it on the way into this plain texture; a copy moves
+		 * the bytes as they are, which is what the display scans out */
+		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+		SDL_GPUTextureLocation s = { .texture = src }, d = { .texture = gtex[n] };
+		SDL_CopyGPUTextureToTexture(cp, &s, &d, w, h, 1, false);
+		SDL_EndGPUCopyPass(cp);
+	} else {
+		SDL_GPUBlitInfo blit = { .source = { .texture = src, .w = w, .h = h }, .destination = { .texture = gtex[n], .w = w, .h = h }, .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_NEAREST };
+		SDL_BlitGPUTexture(cmd, &blit);
+	}
+	if (gtl[n] > 1) SDL_GenerateMipmapsForGPUTexture(cmd, gtex[n]);
+	return cmd;
+}
+static void gtex_queued(SDL_GPUFence *f) { if (f && nqueued < QUEUE_MAX) queued[nqueued++] = f; else if (f) SDL_ReleaseGPUFence(gpu, f); }
+/* a finished frame whose flip is still queued, copied here before the game draws over it (gfx_gpu.c flip_hold): the slot to
+ * hand to window_show_kept when the flip is made, or to window_drop_kept; -1: no slot (the flip shows the buffer as it is) */
+int window_keep_gpu(void *src, uint32_t w, uint32_t h, int raw) {
+	if (!active || !gpu || !w || !h || w > 16384 || h > 16384 || (metrics_osd_level() > 0 && osd_cpu())) return -1;
+	pthread_mutex_lock(&lock);
+	int n = gtex_slot(w, h);
+	SDL_GPUCommandBuffer *cmd = n >= 0 ? gtex_copy(src, n, w, h, raw) : 0;
+	if (cmd) {
+		if (queue_limit() > 0) gkept_fence[n] = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd); else SDL_SubmitGPUCommandBuffer(cmd);
+		gkept[n] = 1;
+	} else n = -1;
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+void window_show_kept(int n) {
+	if (n < 0 || n >= NGTEX) return;
+	pthread_mutex_lock(&lock);
+	if (gkept[n]) { gkept[n] = 0; gtex_queued(gkept_fence[n]); gkept_fence[n] = 0; gidx = n; gnew = 1; new_frame = 0; gready_us[n] = now_us(); }
+	pthread_mutex_unlock(&lock);
+}
+void window_drop_kept(int n) {
+	if (n < 0 || n >= NGTEX) return;
+	pthread_mutex_lock(&lock);
+	if (gkept[n]) { gkept[n] = 0; if (gkept_fence[n]) SDL_ReleaseGPUFence(gpu, gkept_fence[n]); gkept_fence[n] = 0; }
+	pthread_mutex_unlock(&lock);
+}
+void window_present_gpu(void *src, uint32_t w, uint32_t h, int raw) {
+	if (!active || !gpu || !w || !h || w > 16384 || h > 16384) return;
+	pthread_mutex_lock(&lock);
+	const int n = gtex_slot(w, h);
+	if (n < 0) { pthread_mutex_unlock(&lock); return; }
 	/* the overlay is off here by default (RECOMP_OSD=0, metrics.c's own comment says why): without
 	 * a blending shader of its own in gfx_gpu.c (not written yet), the only way to blend a
 	 * translucent overlay onto a frame that's already a GPU texture is to round-trip it through the
@@ -988,24 +1042,10 @@ void window_present_gpu(void *src, uint32_t w, uint32_t h, int raw) {
 		if (done) { gidx = n; gnew = 1; new_frame = 0; gready_us[n] = now_us(); } else osd = 0;
 	}
 	if (!osd) {
-		SDL_GPUCommandBuffer *cmd = gtex[n] ? SDL_AcquireGPUCommandBuffer(gpu) : 0;
-		if (cmd && raw) {
-			/* raw: an sRGB frame (Killzone's). A blit would decode it on the way into this plain texture; a copy moves
-			 * the bytes as they are, which is what the display scans out */
-			SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
-			SDL_GPUTextureLocation s = { .texture = src }, d = { .texture = gtex[n] };
-			SDL_CopyGPUTextureToTexture(cp, &s, &d, w, h, 1, false);
-			SDL_EndGPUCopyPass(cp);
-		} else if (cmd) {
-			SDL_GPUBlitInfo blit = { .source = { .texture = src, .w = w, .h = h }, .destination = { .texture = gtex[n], .w = w, .h = h }, .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_NEAREST };
-			SDL_BlitGPUTexture(cmd, &blit);
-		}
+		SDL_GPUCommandBuffer *cmd = gtex_copy(src, n, w, h, raw);
 		if (cmd) {
-			if (gtl[n] > 1) SDL_GenerateMipmapsForGPUTexture(cmd, gtex[n]);
-			if (queue_limit() > 0) {
-				SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-				if (f && nqueued < QUEUE_MAX) queued[nqueued++] = f; else if (f) SDL_ReleaseGPUFence(gpu, f);
-			} else SDL_SubmitGPUCommandBuffer(cmd);
+			if (queue_limit() > 0) gtex_queued(SDL_SubmitGPUCommandBufferAndAcquireFence(cmd));
+			else SDL_SubmitGPUCommandBuffer(cmd);
 			gidx = n; gnew = 1; new_frame = 0; gready_us[n] = now_us();
 		}
 	}
@@ -1313,10 +1353,15 @@ void window_run(void *(*fn)(void *), void *arg) {
 	/* the picture is scaled to the panel by the display hardware, not by us: buffers of RECOMP_WINDOW_LINES lines (in the
 	 * window's own shape, never more than it has; 0: the panel's own size). Composing the game's 960x544 into a 2400x1080
 	 * buffer, and the on-screen buttons over it, cost a Mali-G52 more than half of a 60 Hz frame in the port's first days;
-	 * measured again on 2026-12-24, 1080 lines cost it 1.3 ms, and 544 hid whatever a finer render scale drew. Before the swapchain:
+	 * measured again on 2026-12-24, 1080 lines cost it 1.3 ms, and 544 hid whatever a finer render scale drew
+	 * (RECOMP_WINDOW_LINES=game follows the scale: Street Fighter X Tekken, where that ms is one too many). Before the swapchain:
 	 * its extent is the native window's */
 	if (win) {
-		const char *le = getenv("RECOMP_WINDOW_LINES"); const int lines = le && *le ? atoi(le) : settings_int("window_lines", 1080);
+		const char *le = getenv("RECOMP_WINDOW_LINES"); int lines = le && *le ? atoi(le) : settings_int("window_lines", 1080);
+		if (le && !strcmp(le, "game")) {   /* as many as the game draws (544 at the render scale; the automatic one: the panel's): the picture goes over 1:1 and the display alone enlarges it */
+			const char *re = getenv("RECOMP_RENDER_SCALE"); const double rs = re ? atof(re) : settings_float("render_scale", 1);
+			lines = rs <= 0 ? 1080 : rs <= 1 ? 544 : (int)(544 * rs + 0.5);
+		}
 		SDL_SetNumberProperty(SDL_GetWindowProperties(win), "nativ.swapchain_lines", lines);   /* (runtime/platform/sdl-patches: SDL's own swapchain size is the window's) */
 		fprintf(stderr, "    window: buffers of at most %d lines, scaled by the display\n", lines);
 	}

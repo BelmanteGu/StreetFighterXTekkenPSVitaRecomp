@@ -238,7 +238,8 @@ static void draw_body(const GfxDraw *d) {   /* (under the lock) */
 #define AQ_N 2048u
 typedef struct { uint32_t vaddr[32], vval[32], faddr[4], fval[4]; uint8_t nv, nf; } AqKick;   /* a scene kick's words (gfx_kick_async) */
 static void end_body(void); static void kick_body(const AqKick *k);
-typedef struct { int op; union { GfxDraw d; GfxTarget t; AqKick k; } u; } AqItem;   /* op 0 draw, 1 scene begin, 2 scene end, 3 kick */
+typedef struct { int op; union { GfxDraw d; GfxTarget t; AqKick k; uint32_t base; } u; } AqItem;   /* op 0 draw, 1 scene begin, 2 scene end, 3 kick, 4 a flip queued (gfx_flip_queued) */
+void gfx_gpu_flip_queued(uint32_t base);
 static AqItem *aq; static uint64_t aq_head, aq_tail;   /* head: pushed (under aq_m); tail: done (the worker's, atomic) */
 static pthread_mutex_t aq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t aq_work = PTHREAD_COND_INITIALIZER, aq_done = PTHREAD_COND_INITIALIZER;
 static int aq_sleeping, aq_started;
@@ -261,7 +262,7 @@ static void *aq_worker(void *arg) {
 		pthread_mutex_unlock(&aq_m);
 		const int m = metrics_on(); const uint64_t t0 = m ? now_us() : 0;
 		gfx_lock_take_raw(); gfx_host_depth++;
-		for (; t < h; t++) { const AqItem *it = &aq[t % AQ_N]; switch (it->op) { case 0: draw_body(&it->u.d); if (m) metrics_add_draw(); break; case 1: begin_body(&it->u.t); if (m) metrics_add_scene(); break; case 2: end_body(); break; default: kick_body(&it->u.k); } __atomic_store_n(&aq_tail, t + 1, __ATOMIC_RELEASE); }
+		for (; t < h; t++) { const AqItem *it = &aq[t % AQ_N]; switch (it->op) { case 0: draw_body(&it->u.d); if (m) metrics_add_draw(); break; case 1: begin_body(&it->u.t); if (m) metrics_add_scene(); break; case 2: end_body(); break; case 4: gfx_gpu_flip_queued(it->u.base); break; default: kick_body(&it->u.k); } __atomic_store_n(&aq_tail, t + 1, __ATOMIC_RELEASE); }
 		gfx_host_depth--; gfx_lock_give();
 		if (m) metrics_add_render(now_us() - t0);
 		pthread_mutex_lock(&aq_m); pthread_cond_broadcast(&aq_done); pthread_mutex_unlock(&aq_m);
@@ -273,7 +274,7 @@ static void aq_push(int op, const void *v) {
 	pthread_mutex_lock(&aq_m);
 	while (aq_head - __atomic_load_n(&aq_tail, __ATOMIC_ACQUIRE) >= AQ_N) { pthread_cond_signal(&aq_work); pthread_cond_wait(&aq_done, &aq_m); }
 	AqItem *it = &aq[aq_head % AQ_N]; it->op = op;
-	if (op == 0) it->u.d = *(const GfxDraw *)v; else if (op == 1) it->u.t = *(const GfxTarget *)v; else if (op == 3) it->u.k = *(const AqKick *)v;
+	if (op == 0) it->u.d = *(const GfxDraw *)v; else if (op == 1) it->u.t = *(const GfxTarget *)v; else if (op == 3) it->u.k = *(const AqKick *)v; else if (op == 4) it->u.base = *(const uint32_t *)v;
 	aq_head++;
 	if (aq_sleeping) pthread_cond_signal(&aq_work);
 	pthread_mutex_unlock(&aq_m);
@@ -382,6 +383,12 @@ void gfx_end_scene(void) {
 	LOCKED_M(end_body());
 	if (m) metrics_add_render(now_us() - t0);
 }
+/* the game queued the flip that shows base (sceGxmDisplayQueueAddEntry), in order with the scenes around it: until that flip
+ * is made, a scene that begins on base leaves the finished picture aside for it (gfx_gpu.c flip_hold) */
+void gfx_flip_queued(uint32_t base) {
+	if (!base || !gpu_backend() || aq_push_op(4, &base)) return;
+	LOCKED(gfx_gpu_flip_queued(base));
+}
 void gfx_frame_queued(void) {   /* (the game's thread: under the lock, as its draws; only the motion vectors use it: RECOMP_MV, RECOMP_FSR) */
 	if (gpu_backend() && gfx_gpu_mv_on()) LOCKED(gfx_gpu_frame_queued());
 }
@@ -399,19 +406,39 @@ static int readback_prewait(void) { static int v = -1; if (v < 0) { const char *
  * thread, the composite first, then its ~47 HUD draws; at 60 fps the display thread's flip sometimes came after the composite,
  * and that frame showed without its HUD, the rest of its draws counted into the buffer's next one (F5, 2026-11-01: "1 draws
  * into it", then 95). Up to RECOMP_PRESENT_SCENE_WAIT_MS (default 50, 0 off) */
+/* RECOMP_PRESENT_CHECK=1: the last scene, kick, display queue and flip calls, in the order the game made them, told when a
+ * flip shows an old picture (gfx_gpu.c present_check_flip) */
+static struct { uint64_t t; const char *what; uint32_t a, b; char th[16]; } ft_ev[64]; static unsigned ft_n; static pthread_mutex_t ft_m = PTHREAD_MUTEX_INITIALIZER;
+int flip_trace_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_PRESENT_CHECK"); v = e && *e && *e != '0'; } return v; }
+void flip_trace(const char *what, uint32_t a, uint32_t b) {
+	if (!flip_trace_on()) return;
+	extern void plat_thread_name(char *buf, size_t n);
+	pthread_mutex_lock(&ft_m); const unsigned i = ft_n++ & 63;
+	ft_ev[i].t = now_us(); ft_ev[i].what = what; ft_ev[i].a = a; ft_ev[i].b = b; plat_thread_name(ft_ev[i].th, sizeof ft_ev[i].th);
+	pthread_mutex_unlock(&ft_m);
+}
+void flip_trace_dump(void) {
+	static int left = 40; if (left-- <= 0) return;
+	pthread_mutex_lock(&ft_m); const uint64_t now = now_us();
+	for (unsigned i = ft_n > 40 ? ft_n - 40 : 0; i < ft_n; i++) fprintf(stderr, "    flip trace: %8.2f ms %-16s %-8s %#x %#x\n", ((double)ft_ev[i & 63].t - (double)now) / 1e3, ft_ev[i & 63].th, ft_ev[i & 63].what, ft_ev[i & 63].a, ft_ev[i & 63].b);
+	pthread_mutex_unlock(&ft_m);
+}
 int gfx_gpu_scene_open_on(uint32_t base);
+int gfx_gpu_flip_held(uint32_t base);
 static void present_scene_wait(uint32_t base) {
 	static int lim = -1; if (lim < 0) { const char *e = getenv("RECOMP_PRESENT_SCENE_WAIT_MS"); lim = e && *e ? atoi(e) : 50; }
 	if (lim <= 0) return;
 	const uint64_t t0 = now_us(); static unsigned waits, timeouts;
 	for (int first = 1;; first = 0) {
-		int open; LOCKED(open = gfx_gpu_scene_open_on(base));
+		int open; LOCKED(open = gfx_gpu_scene_open_on(base) && !gfx_gpu_flip_held(base));   /* (held: the scene is a later frame's, and this one's picture is aside) */
+		
 		if (!open) { if (!first && !waits++) fprintf(stderr, "    present: waited for a scene still drawing into the buffer shown (%#x, %.2f ms): the first such\n", base, (now_us() - t0) / 1e3); return; }
 		if (now_us() - t0 > (uint64_t)lim * 1000) { if (!timeouts++) fprintf(stderr, "    present: a scene into the buffer shown (%#x) still open after %d ms: shown as it is\n", base, lim); return; }
 		plat_sleep_ns(100000);
 	}
 }
 void gfx_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch, uint32_t format) {
+	flip_trace("present", base, 0);
 	if (gpu_backend()) present_scene_wait(base);
 	if (gpu_backend()) { extern void window_queue_wait(void); window_queue_wait(); }
 	if (gpu_backend() && readback_prewait()) {

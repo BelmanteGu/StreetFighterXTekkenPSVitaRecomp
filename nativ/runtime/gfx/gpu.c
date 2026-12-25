@@ -327,7 +327,7 @@ static int bridge(Bridge *b) {
 	 * (0x1057) until the GPU work the syncs guard is done, calls the game's display callback, then
 	 * releases it (0x1050). The host's GPU work is done when the scene ends, so every flip is complete
 	 * at once: status 0 (out { status, event flag, mask } all zero) */
-	case 0x104f: return 1;   /* FLIP (_, display, sync handles[4], flags, count) */
+	case 0x104f: { extern void flip_trace(const char *what, uint32_t a, uint32_t b); flip_trace("FLIP", RD32(b->in + 8), RD32(b->in + 12)); } return 1;   /* FLIP (_, display, sync handles[4], flags, count) */
 	case 0x1057: return 1;   /* FLIP_STATUS (_, display): 0 = complete */
 	case 0x1050: return 1;   /* FLIP_RELEASE (_, display) */
 	case 0x108d: WR32(b->out + 4, handle()); return 1;   /* REGISTER_TRANSFER_CONTEXT: out { error, handle } */

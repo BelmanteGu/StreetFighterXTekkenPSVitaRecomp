@@ -1,8 +1,8 @@
-# Street Fighter X Tekken (PCSE00005): the game runs at 60 on its own; the two hooks only make its busy waits sleep (hooks.c).
+# Street Fighter X Tekken (PCSE00005): the game runs at 60 on its own; the hooks only make its busy waits sleep (hooks.c).
 NAME = "STREET FIGHTER X TEKKEN"
 ELF = "eboot.bin.elf"
 MODULES = "libc libgxm_es4 libgpu_es4 libfios2 libscemp4"
-IHOOKS = "0x816a59dc:sfx_job_wait 0x81742bd0:sfx_movie_audio"
+IHOOKS = "0x816a59dc:sfx_job_wait 0x81742bd0:sfx_movie_audio 0x81926450:sfx_demux_wait 0x8192666c:sfx_demux_wait 0x819267ba:sfx_demux_wait"
 SPLIT = "64"              # 490 MB of C: in 64 parts each compile needs about half a GB of memory
 TEST_FRAMES = 600
 # shipped in sce_module/ but not loaded: libult steroid

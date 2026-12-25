@@ -31,3 +31,17 @@ The patch gives the backend one `VkPipelineCache` for all graphics and compute p
 
 Rebuild the patch from a pristine tarball and an edited copy:
 `diff -u a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c` with the file names as `a/src/...` and `b/src/...`.
+
+## 0003-vulkan-narrow-barriers.patch
+
+SDL_GPU's Vulkan barriers name every shader stage, so each render pass that samples an earlier pass's picture holds its
+vertex work until that pass's fragment work is done. A tile-based GPU (Mali) runs the two side by side when it may; with
+SDL's barriers it ran every pass alone (Street Fighter X Tekken on a Mali-G52: a frame went from about 11 to 8-9.7 million
+GPU cycles, though not in the same scene).
+
+- A texture made readable for sampling is waited for by the fragment stage only, until a vertex shader with textures is
+  created; from then on the vertex stage too.
+- An upload into a buffer named "nativ ring" (`gfx_gpu.c` `ring_props`) waits only for earlier transfers: the renderer
+  never writes a part of a ring the GPU may still read.
+
+`NATIV_VK_WIDE_BARRIERS=1`: SDL's own barriers, for an A/B.

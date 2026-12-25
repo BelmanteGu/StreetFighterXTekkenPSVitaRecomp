@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -29,8 +30,17 @@ static long core_speed(int c) {
 	return 0;
 }
 static int is_held(int t) { for (int i = 0; i < HELD; i++) if (__atomic_load_n(&held[i], __ATOMIC_ACQUIRE) == t) return 1; return 0; }
+/* RECOMP_BIG_CORES_ALSO="name,name": further threads by name, for a game whose jobs are what a frame waits for. (Asking the
+ * scheduler instead, sched_setattr's utilization clamp, is refused by a Galaxy A32's 4.14 kernel.) */
+static int also(int t, const char *names) {
+	char p[64], n[32]; snprintf(p, sizeof p, "/proc/self/task/%d/comm", t); FILE *f = fopen(p, "r"); if (!f) return 0;
+	const int ok = fgets(n, sizeof n, f) != 0; fclose(f); if (!ok) return 0;
+	n[strcspn(n, "\n")] = 0; const size_t l = strlen(n);
+	for (const char *q = names; l && (q = strstr(q, n)); q += l) if ((q == names || q[-1] == ',') && (!q[l] || q[l] == ',')) return 1;
+	return 0;
+}
 static void *keeper(void *arg) {
-	(void)arg; pthread_setname_np(pthread_self(), "BigCores");
+	const char *names = getenv("RECOMP_BIG_CORES_ALSO"); if (names && !*names) names = 0;
 	for (;;) {
 		for (int i = 0; i < HELD; i++) {
 			const int t = __atomic_load_n(&held[i], __ATOMIC_ACQUIRE); cpu_set_t s;
@@ -40,6 +50,7 @@ static void *keeper(void *arg) {
 		for (struct dirent *e; d && (e = readdir(d)); ) {
 			const int t = atoi(e->d_name); cpu_set_t s;
 			if (t <= 0 || is_held(t)) continue;
+			if (names && also(t, names)) { if (!sched_getaffinity(t, sizeof s, &s) && !CPU_EQUAL(&s, &big)) sched_setaffinity(t, sizeof big, &big); continue; }
 			if (getpriority(PRIO_PROCESS, (id_t)t) == HELD_NICE) setpriority(PRIO_PROCESS, (id_t)t, 0);   /* (inherited as well; no system thread uses this value) */
 			if (!sched_getaffinity(t, sizeof s, &s) && CPU_EQUAL(&s, &big)) sched_setaffinity(t, sizeof all, &all);
 		}

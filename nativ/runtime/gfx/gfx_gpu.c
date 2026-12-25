@@ -116,9 +116,11 @@ int gfx_gpu_overlay_costs(uint32_t *builds, uint32_t *uploads, uint32_t *skipped
 	*build_us = c->t_shader + c->t_pipe; *wait_us = c->t_tgt_download + c->t_readback_wait + c->t_ring_wait;
 	return 1;
 }
-#define VRING_WORDS (16u << 20)   /* the vertex ring: 64 MB of PA records, several frames' worth */
+#define VRING_WORDS (10u << 20)   /* the vertex ring: 40 MB of PA records, several frames' worth */
+#define VSTAT_WORDS (6u << 20)    /* after it in the same buffer: the streams the game doesn't rewrite, uploaded once (stat_get) */
 static SDL_GPUBuffer *vring; static SDL_GPUTransferBuffer *vring_xfer; static uint32_t vring_pos;   /* in words */
-#define IRING_WORDS (4u << 20)    /* the index ring: 16 MB of 32-bit indices */
+#define IRING_WORDS (5u << 19)    /* the index ring: 10 MB of 32-bit indices */
+#define ISTAT_WORDS (3u << 19)    /* after it in the same buffer: the index arrays the game doesn't rewrite */
 static SDL_GPUBuffer *iring; static SDL_GPUTransferBuffer *iring_xfer; static uint32_t iring_pos;
 /* the LDST window ring: the 64 KB guest-memory windows a vertex or fragment program's LDSTs read through
  * (usse_spirv.h's USSE_LDST_WINDOW), placed at any word offset (the draw's window table carries it). It replaced a
@@ -149,6 +151,9 @@ static int batch_flushing;   /* inside batch_flush: it must not run again from a
  * SDL_WaitAndAcquireGPUSwapchainTexture holding the same lock for a drawable that only the next
  * present can free -- and present was waiting on the renderer lock for this draw. */
 static SDL_GPUDevice *gpu(void);
+/* the rings by name: our SDL (platform/sdl-patches/0003) then lets an upload into one start while earlier draws still
+ * run -- ring_wait_region keeps every region a submitted draw reads from being written */
+static SDL_PropertiesID ring_props(void) { static SDL_PropertiesID p; if (!p) { p = SDL_CreateProperties(); SDL_SetStringProperty(p, SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, "nativ ring"); } return p; }
 #define RING_FENCES 64
 typedef struct { SDL_GPUFence *f; uint32_t vlo, vhi, ilo, ihi, wlo, whi; uint64_t vlap, ilap, wlap; } RingFence;   /* the words [lo, hi) of each ring its draws' records occupy, and in which lap of that ring */
 static RingFence ring_fences[RING_FENCES]; static int n_ring_fences;
@@ -3649,8 +3654,51 @@ void gfx_gpu_frame_queued(void) {
 	mv_best = 0; mv_best_n = 0;
 	mv_frame_end(); mv_qframe++;
 }
+static int present_check(void); static void present_check_scene(uint32_t base);
+/* The flips the game has queued and the display has not made yet. The console's GPU does not draw into a buffer whose flip is
+ * still queued (libgxm's display queue ties the two buffers' sync objects); this host's renderer drew at once, over a picture
+ * nobody had seen: that flip then showed the next frame, and the one after it went back (Street Fighter X Tekken queues two
+ * frames ahead of the screen: the picture flickered whenever the game got ahead). Waiting here for the flip would hold the
+ * renderer for the display, which waits for the renderer; the finished picture is copied aside instead, only when a scene
+ * begins on a buffer still in the queue, and the flip shows the copy. RECOMP_GPU_NO_FLIP_HOLD=1: as before */
+static uint32_t flipq[8]; static int nflipq;
+static struct { uint32_t base; int full, slot; uint64_t gen; } held[4]; static unsigned n_held;
+void gfx_gpu_flip_queued(uint32_t base) {   /* (under the lock, in order with the scenes) */
+	if (nflipq == 8) { nflipq--; memmove(flipq, flipq + 1, sizeof flipq[0] * 7); }
+	flipq[nflipq++] = base;
+}
+int gfx_gpu_flip_held(uint32_t base) { for (int i = 0; i < 4; i++) if (held[i].full && held[i].base == base) return 1; return 0; }
+int window_keep_gpu(void *src, uint32_t w, uint32_t h, int raw); void window_show_kept(int n), window_drop_kept(int n);
+static uint32_t flip_w;   /* the width the display last showed (the pitch may be wider) */
+static void held_drop(int i) { window_drop_kept(held[i].slot); held[i].full = 0; }
+static int flip_made(uint32_t base) {   /* the flip to base is made: it and any older one leave the queue. The held picture's index, or -1 */
+	int k = 0; while (k < nflipq && flipq[k] != base) k++;
+	if (k == nflipq) return -1;
+	for (int j = 0; j < k; j++) for (int i = 0; i < 4; i++) if (held[i].full && held[i].base == flipq[j]) held_drop(i);
+	nflipq -= k + 1; memmove(flipq, flipq + k + 1, sizeof flipq[0] * (size_t)nflipq);
+	for (int i = 0; i < 4; i++) if (held[i].full && held[i].base == base) return i;
+	return -1;
+}
+static void flip_hold(uint32_t base) {
+	extern int window_active(void), window_gpu_direct_present(void);
+	static int off = -1; if (off < 0) off = getenv("RECOMP_GPU_NO_FLIP_HOLD") != 0;
+	int k = 0; while (k < nflipq && flipq[k] != base) k++;
+	if (off || !base || k == nflipq || !window_active() || !window_gpu_direct_present() || gfx_gpu_flip_held(base)) return;
+	TargetEntry *e = 0;
+	for (int i = 0; i < ntargets; i++) { TargetEntry *x = &targets[i]; if (x->addr == base && x->color && x->type == 0 && (x->kind == TK_U8 || x->kind == TK_U8S) && (!e || x->gen > e->gen)) e = x; }
+	if (!e || !e->gpu_dirty) return;
+	int s = 0; while (s < 4 && held[s].full) s++;
+	if (s == 4) return;
+	batch_flush("a queued flip's picture kept");
+	const int slot = window_keep_gpu(e->color, TSX(e, flip_w && flip_w <= e->width ? flip_w : e->width), TSY(e, e->height), e->kind == TK_U8S);
+	if (slot < 0) return;
+	held[s].base = base; held[s].slot = slot; held[s].gen = e->gen; held[s].full = 1;
+	if (!n_held++) fprintf(stderr, "    present: a scene began on a buffer whose flip is still queued (%#x): its picture is kept for the flip\n", base);
+}
 void gfx_gpu_begin_scene(const GfxTarget *t) {
+	if (gpu()) flip_hold(t->data);
 	scene_open = 1; scene_thread = pthread_self();
+	if (present_check()) present_check_scene(t->data);
 	if (pass_count_on()) pc_scene_begin(&pass_count);
 	scene_trace_addr = scene_trace_draw = 0;
 	gfx_soft_use_interp();   /* the CPU fallback and check reference run the real shaders */
@@ -5076,6 +5124,7 @@ static void batch_flush(const char *why) {
 	batch_flushing = 1; batch_flush_body(why); batch_flushing = 0;
 	if (nview_released) view_released_free();   /* evicted view variants: nothing unsubmitted binds them now */
 }
+static void stat_upload(SDL_GPUCopyPass *cp);   /* (the static vertex data placed since the last batch, below) */
 static void batch_flush_body(const char *why) {
 	fetch_join();
 	if (!batch.n && !batch.nev) return;   /* (events alone -- a scene whose views were built but whose draws never reached the GPU -- still go: their consumer may be a later scene) */
@@ -5095,11 +5144,12 @@ static void batch_flush_body(const char *why) {
 	if (batch.n) {   /* the rings: the batch's draws took consecutive regions (a wrap flushes first), so one upload each covers them all -- alignment gaps between records included, harmless */
 		for (int i = 0; i < batch.n; i++) {
 			BatchDraw *b = &batch.d[i];
-			if (b->vring_off < vlo) vlo = b->vring_off; if (b->vring_off + b->vbytes > vhi) vhi = b->vring_off + b->vbytes;
-			if (b->indexed) { if (b->iring_off < ilo) ilo = b->iring_off; if (b->iring_off + b->ibytes > ihi) ihi = b->iring_off + b->ibytes; }
+			if (b->vbytes) { if (b->vring_off < vlo) vlo = b->vring_off; if (b->vring_off + b->vbytes > vhi) vhi = b->vring_off + b->vbytes; }
+			if (b->indexed && b->ibytes) {   /* (ibytes, vbytes 0: drawn from the static part, nothing in the ring) */ if (b->iring_off < ilo) ilo = b->iring_off; if (b->iring_off + b->ibytes > ihi) ihi = b->iring_off + b->ibytes; }
 		}
 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
-		{ SDL_GPUTransferBufferLocation s = { .transfer_buffer = vring_xfer, .offset = vlo }; SDL_GPUBufferRegion r = { .buffer = vring, .offset = vlo, .size = vhi - vlo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its own region of the ring: nothing else in flight touches it */
+		stat_upload(cp);
+		if (vhi > vlo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = vring_xfer, .offset = vlo }; SDL_GPUBufferRegion r = { .buffer = vring, .offset = vlo, .size = vhi - vlo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its own region of the ring: nothing else in flight touches it */
 		if (ihi > ilo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = iring_xfer, .offset = ilo }; SDL_GPUBufferRegion r = { .buffer = iring, .offset = ilo, .size = ihi - ilo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }
 		if (bw_hi > bw_lo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = wring_xfer, .offset = 4 * bw_lo }; SDL_GPUBufferRegion r = { .buffer = wring, .offset = 4 * bw_lo, .size = 4 * (bw_hi - bw_lo) }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* the windows this batch placed (a wrap flushes first: one region) */
 		if (batch.nq) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = qzero, .offset = 0 }; SDL_GPUBufferRegion r = { .buffer = qbuf, .offset = 0, .size = 4u * (uint32_t)batch.nq }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its visibility counters from 0 */
@@ -5140,7 +5190,7 @@ static void batch_flush_body(const char *why) {
 					const int k = glive.draw++;
 					if (glive.list != glive.listed) { const ShaderEntry *fe = b->pipe->fse; const GfxBlend *bl = &b->pipe->blend; (void)bl;
 						fprintf(stderr, "live draw %d: tgt %#x %ux%u v %08x f %08x fetch %d idx %u vp %.0fx%.0f sc %d,%d %dx%d tex %d nfpass %d", k, scene_target.data, scene_target.width, scene_target.height, b->pipe->vprog, b->pipe->fprog, fe ? fe->fetch : -1, b->nidx, b->vp.w, b->vp.h, b->sc.x, b->sc.y, b->sc.w, b->sc.h, b->ntsb, e);
-						fprintf(stderr, " depth %d/%d stencil %d ref %d\n", (int)b->pipe->depth_func, b->pipe->depth_write, b->pipe->stencil_func, b->stencil_ref); }
+						fprintf(stderr, " depth %d/%d stencil %d ref %d prog %x/%x cull %d blend %d\n", (int)b->pipe->depth_func, b->pipe->depth_write, b->pipe->stencil_func, b->stencil_ref, b->pipe->vse ? ((const ShaderEntry *)b->pipe->vse)->addr : 0, fe ? fe->addr : 0, (int)b->pipe->cull_sdl, bl->present); }
 					if (k < glive.lo || k >= glive.hi || k == glive.skip) continue;
 				}
 				if (!b->pipe->pipe) continue;   /* (gpu_overlap: its pipeline failed to build -- dropped, the state before it still current) */
@@ -5419,16 +5469,102 @@ typedef struct {
 	uint32_t lo, hi, ntri, nidx;    /* the draw's index range and its triangles (3 indices each) */
 	int nst; struct { int s; uint32_t src, bytes; } st[16];   /* the stream copies: guest address, byte count */
 	uint32_t words;                 /* ring words every copy takes together (each 4-byte aligned, one slack word after it) */
+	uint32_t soff[16], isoff;       /* each stream's / the index array's word offset in its buffer's static part (stat_get), or ~0: copied into the ring */
 } VfPlan;
 static uint32_t hash32(const void *p, size_t n) { const uint8_t *b = p; uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; } return h; }
 static uint32_t attr_bytes(uint8_t fmt) { switch (fmt) { case 9: case 10: return 4; case 6: case 3: case 7: case 2: case 8: return 2; default: return 1; } }   /* gfx_soft.c's attr_byte_size */
+/* ---- static vertex data. A stage's streams and index arrays never change, yet every draw copied them into the rings and
+ * the batch uploaded them again: megabytes a frame, twice (Street Fighter X Tekken's truck stage: one draw of 194,733
+ * indices), and the index range was found by reading every index. A range drawn in 3 different frames is watched
+ * (guestwatch.c, as the texture cache does); if no page of it was written by its next frame it goes up once, into the part
+ * of the ring's buffer after the ring, and later draws read it there. A write to one of its pages sends it back to the
+ * ring, to be tried again after a wait that doubles each time (a write fault costs more than copying a small stream).
+ * A place is never rewritten while in use: the parts fill up, and when one is full everything starts over, after the GPU
+ * is done with it. RECOMP_GPU_NO_VSTAT=1: off; RECOMP_GPU_VSTAT_VERIFY=1: each use compares the bytes' hash. */
+#define NSTAT 4096
+typedef struct { uint32_t addr, bytes, off, clock, seen, wait, ilo, ihi; uint64_t frame, retry, hash; uint8_t kind, used, watch; } StatEntry;   /* kind: 0 stream, 1 16-bit indices, 2 32-bit indices */
+static StatEntry stat_tab[NSTAT]; static int stat_n, stat_full; static uint32_t stat_pos[2]; static uint64_t stat_reset_frame;
+static struct { int ring; uint32_t off, words; } stat_up[128]; static int nstat_up;
+static uint64_t n_stat_hit, n_stat_ring, n_stat_lost, n_stat_missed;   /* bytes drawn from the static part / through the ring; entries written to */
+static int vstat_on(void) { static int v = -1; if (v < 0) v = !getenv("RECOMP_GPU_NO_VSTAT"); return v && gwatch_on(); }
+static int vstat_verify(void) { static int v = -1; if (v < 0) v = getenv("RECOMP_GPU_VSTAT_VERIFY") != 0; return v; }
+static void stat_upload(SDL_GPUCopyPass *cp) {
+	for (int i = 0; i < nstat_up; i++) {
+		SDL_GPUTransferBufferLocation s = { .transfer_buffer = stat_up[i].ring ? iring_xfer : vring_xfer, .offset = 4 * stat_up[i].off };
+		SDL_GPUBufferRegion r = { .buffer = stat_up[i].ring ? iring : vring, .offset = 4 * stat_up[i].off, .size = 4 * stat_up[i].words };
+		SDL_UploadToGPUBuffer(cp, &s, &r, false);
+	}
+	nstat_up = 0;
+}
+static void stat_begin_draw(void) {   /* before a draw's lookups: start over when a part filled up (at most every 10 s) */
+	if (!stat_full || gpu_frame_no < stat_reset_frame + 600) return;
+	batch_flush("static vertex data full");
+	if (nstat_up) return;   /* (placed for a draw that isn't in a batch: next time) */
+	for (int i = 0; i < n_ring_fences; i++) { SDL_WaitForGPUFences(gpu(), true, &ring_fences[i].f, 1); SDL_ReleaseGPUFence(gpu(), ring_fences[i].f); }
+	n_ring_fences = 0;
+	memset(stat_tab, 0, sizeof stat_tab); stat_n = 0; stat_pos[0] = stat_pos[1] = 0; stat_full = 0; stat_reset_frame = gpu_frame_no;
+}
+static void index_range(const uint8_t *ib, int wide, uint32_t n, uint32_t *lo_, uint32_t *hi_) {
+	uint32_t lo = ~0u, hi = 0;
+	if (wide) for (uint32_t i = 0; i < n; i++) { uint32_t ix; memcpy(&ix, ib + 4 * i, 4); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
+	else for (uint32_t i = 0; i < n; i++) { uint16_t ix; memcpy(&ix, ib + 2 * i, 2); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
+	*lo_ = lo; *hi_ = hi;
+}
+static StatEntry *stat_get(int kind, uint32_t addr, uint32_t bytes) {   /* the range's entry when its bytes are in the static part, else 0 */
+	if (bytes < 512 || !vstat_on() || (uint64_t)addr + bytes > (1ull << 32)) return 0;
+	const int ring = kind != 0; SDL_GPUTransferBuffer *xb = ring ? iring_xfer : vring_xfer;
+	if (!xb) return 0;
+	const uint64_t now = gpu_frame_no + 1; StatEntry *e;
+	uint32_t h = (addr * 2654435761u ^ bytes * 40503u ^ (uint32_t)kind); h ^= h >> 15;
+	for (;; h++) {
+		e = &stat_tab[h % NSTAT];
+		if (!e->used) {
+			if (stat_n >= NSTAT * 3 / 4) { stat_full = 1; return 0; }
+			stat_n++; *e = (StatEntry){ .addr = addr, .bytes = bytes, .off = ~0u, .seen = 1, .frame = now, .kind = (uint8_t)kind, .used = 1 };
+			return 0;
+		}
+		if (e->addr == addr && e->bytes == bytes && e->kind == kind) break;
+	}
+	if (e->watch && !gwatch_unchanged(addr, bytes, &e->clock)) {   /* written to */
+		if (e->off != ~0u) n_stat_lost++;
+		e->off = ~0u; e->watch = 0; e->wait = e->wait ? (e->wait < 2048 ? 2 * e->wait : e->wait) : 16; e->retry = now + e->wait;
+	}
+	if (e->off != ~0u) {
+		e->frame = now; n_stat_hit += bytes;
+		if (vstat_verify() && hash_bytes(G(addr), bytes) != e->hash) { n_stat_missed++; fprintf(stderr, "    gpu: static vertex data MISSED a write: %#x, %u bytes\n", addr, bytes); }
+		return e;
+	}
+	if (e->frame != now) {
+		e->frame = now; e->seen++;
+		if (e->watch) {   /* unchanged since an earlier frame: up it goes (still read-only: a write from here on is stamped) */
+			const uint32_t words = (bytes + 3) / 4 + 1, base = ring ? IRING_WORDS : VRING_WORDS, cap = ring ? ISTAT_WORDS : VSTAT_WORDS;
+			if (stat_pos[ring] + words > cap) stat_full = 1;
+			else if (nstat_up < 128) {
+				uint32_t *m = (uint32_t *)SDL_MapGPUTransferBuffer(gpu(), xb, false);
+				if (m) {
+					const uint32_t off = base + stat_pos[ring];
+					memcpy(m + off, G(addr), bytes); SDL_UnmapGPUTransferBuffer(gpu(), xb);
+					if (ring) index_range(G(addr), kind == 2, bytes / (kind == 2 ? 4 : 2), &e->ilo, &e->ihi);
+					if (vstat_verify()) e->hash = hash_bytes(G(addr), bytes);
+					stat_up[nstat_up].ring = ring; stat_up[nstat_up].off = off; stat_up[nstat_up].words = words; nstat_up++;
+					stat_pos[ring] += words; e->off = off; n_stat_hit += bytes;
+					return e;
+				}
+			}
+		} else if (e->seen >= 3 && now >= e->retry) { e->clock = gwatch_protect(addr, bytes); e->watch = 1; }
+	}
+	n_stat_ring += bytes;
+	return 0;
+}
 static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPlan *p) {
 	memset(p, 0, sizeof *p);
 	uint32_t n = d->count; p->ntri = gfx_prim_tris(d->prim, n); p->nidx = 3 * p->ntri;
 	if (g_points_draw) { p->ntri = 2 * n; p->nidx = 6 * n; }   /* (a point is two triangles: the CPU packer, each point's record six times) */
-	uint32_t lo = ~0u, hi = 0; const uint8_t *ib = G(d->indices);   /* the index range, both paths need it */
-	if (d->index_format) for (uint32_t i = 0; i < n; i++) { uint32_t ix; memcpy(&ix, ib + 4 * i, 4); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
-	else for (uint32_t i = 0; i < n; i++) { uint16_t ix; memcpy(&ix, ib + 2 * i, 2); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
+	stat_begin_draw();
+	uint32_t lo, hi; p->isoff = ~0u;   /* the index range, both paths need it */
+	StatEntry *ie = stat_get(d->index_format ? 2 : 1, d->indices, n * (d->index_format ? 4 : 2));
+	if (ie) { lo = ie->ilo; hi = ie->ihi; if (p->nidx == n) p->isoff = ie->off; }   /* (a triangle list whole: the arrays draw as they are) */
+	else index_range(G(d->indices), d->index_format != 0, n, &lo, &hi);
 	p->lo = lo; p->hi = hi;
 	if (cpu_vfetch() || !p->ntri || g_points_draw) return;
 	GfxVertexPacker pk; gfx_vertex_packer_init(&pk, d, vl, npa);
@@ -5459,7 +5595,13 @@ static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPla
 		p->st[m].src = (uint32_t)src; p->st[m].bytes = (uint32_t)bytes;
 		total += bytes; p->words += (uint32_t)((bytes + 3) / 4) + 1;
 	}
-	if (total > VF_MAX_BYTES || hi - lo + 1 > 4u * p->nidx + 4096 || p->words > VRING_WORDS || p->nidx > IRING_WORDS) return;
+	const uint32_t all_words = p->words;
+	if (total > VF_MAX_BYTES || hi - lo + 1 > 4u * p->nidx + 4096 || all_words > VRING_WORDS || p->nidx > IRING_WORDS) return;
+	for (int m = 0; m < p->nst; m++) {
+		StatEntry *e = stat_get(0, p->st[m].src, p->st[m].bytes);
+		p->soff[m] = e ? e->off : ~0u;
+		if (e) p->words -= (p->st[m].bytes + 3) / 4 + 1;
+	}
 	p->hash = hash32(vf, sizeof *vf) | 1;   /* (the struct was zeroed: its padding hashes alike) */
 	p->gpu = 1;
 }
@@ -6595,9 +6737,9 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	uint64_t tv0 = us_now();
 	uint32_t npa = (uint32_t)vs->pa_words, nverts, need_words;
 	if (!vring) {
-		SDL_GPUBufferCreateInfo rci = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = VRING_WORDS * 4 };
+		SDL_GPUBufferCreateInfo rci = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = (VRING_WORDS + VSTAT_WORDS) * 4 }; rci.props = ring_props();
 		vring = SDL_CreateGPUBuffer(gpu(), &rci);
-		SDL_GPUTransferBufferCreateInfo rxi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = VRING_WORDS * 4 };
+		SDL_GPUTransferBufferCreateInfo rxi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (VRING_WORDS + VSTAT_WORDS) * 4 };
 		vring_xfer = SDL_CreateGPUTransferBuffer(gpu(), &rxi);
 		if (!vring || !vring_xfer) { free(check_pre); soft_fallback(d, "no vertex ring"); return; }
 	}
@@ -6607,13 +6749,14 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	else { indexed = !g_points_draw && nuniq <= nidx && nidx <= IRING_WORDS && !no_indexed(); nrec = indexed ? nuniq : nidx; need_words = nrec * npa; }
 	if (need_words > VRING_WORDS) { free(check_pre); soft_fallback(d, "draw larger than the vertex ring"); return; }
 	if (indexed && !iring) {
-		SDL_GPUBufferCreateInfo ici = { .usage = SDL_GPU_BUFFERUSAGE_INDEX, .size = IRING_WORDS * 4 };
+		SDL_GPUBufferCreateInfo ici = { .usage = SDL_GPU_BUFFERUSAGE_INDEX, .size = (IRING_WORDS + ISTAT_WORDS) * 4 }; ici.props = ring_props();
 		iring = SDL_CreateGPUBuffer(gpu(), &ici);
-		SDL_GPUTransferBufferCreateInfo ixi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = IRING_WORDS * 4 };
+		SDL_GPUTransferBufferCreateInfo ixi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (IRING_WORDS + ISTAT_WORDS) * 4 };
 		iring_xfer = SDL_CreateGPUTransferBuffer(gpu(), &ixi);
 		if (!iring || !iring_xfer) { if (plan.gpu) { free(check_pre); soft_fallback(d, "no index ring"); return; } indexed = 0, nrec = nidx, need_words = nrec * npa; }
 	}
-	uint32_t iwords = indexed ? (isize == 2 ? (nidx + 1) / 2 : nidx) : 0;   /* the index ring words this draw takes: 16-bit indices two to a word, every draw's region word-aligned */
+	const int istat = plan.gpu && plan.isoff != ~0u && (kind == GFX_PRIM_TRIANGLES || kind == GFX_PRIM_EDGES);   /* the indices are in the static part */
+	uint32_t iwords = indexed && !istat ? (isize == 2 ? (nidx + 1) / 2 : nidx) : 0;   /* the index ring words this draw takes: 16-bit indices two to a word, every draw's region word-aligned */
 	if (!plan.gpu) { uint32_t al = g_points_draw ? 6 * npa : npa; vring_pos = (vring_pos + al - 1) / al * al; }   /* records of this width start at a multiple of it (point sprites: of six of them, gl_VertexIndex % 6 is the corner) */
 	/* the GPU may still read the ring's start: wait (once per wrap; the ring holds several frames) --
 	 * after submitting the pending draws, whose records are where the ring ends (an idle wait doesn't
@@ -6630,12 +6773,15 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	uint32_t iring_off = 0, vf_stream_w[16] = {0};   /* vf_stream_w: each stream copy's ring word offset (UsseDrawUniforms.stream) */
 	if (plan.gpu) {
 		uint32_t w = vring_pos;
-		for (int m = 0; m < plan.nst; m++) { memcpy(vmap + (w - vring_pos), G(plan.st[m].src), plan.st[m].bytes); vf_stream_w[plan.st[m].s] = w; w += (plan.st[m].bytes + 3) / 4 + 1; }
-		uint32_t *imap = (uint32_t *)SDL_MapGPUTransferBuffer(gpu(), iring_xfer, false) + iring_pos;
-		if (kind == GFX_PRIM_TRIANGLES || kind == GFX_PRIM_EDGES) memcpy(imap, G(d->indices), (size_t)isize * nidx);
-		else { uint32_t *ip = imap; for (uint32_t t = 0; t < ntri; t++) { gfx_prim_tri(d->prim, t, pos); for (int k = 0; k < 3; k++) *ip++ = index_at(d, pos[k]); } }
-		SDL_UnmapGPUTransferBuffer(gpu(), iring_xfer);
-		iring_off = iring_pos * 4; iring_pos += iwords;
+		for (int m = 0; m < plan.nst; m++) if (plan.soff[m] != ~0u) vf_stream_w[plan.st[m].s] = plan.soff[m]; else { memcpy(vmap + (w - vring_pos), G(plan.st[m].src), plan.st[m].bytes); vf_stream_w[plan.st[m].s] = w; w += (plan.st[m].bytes + 3) / 4 + 1; }
+		if (istat) iring_off = plan.isoff * 4;
+		else {
+			uint32_t *imap = (uint32_t *)SDL_MapGPUTransferBuffer(gpu(), iring_xfer, false) + iring_pos;
+			if (kind == GFX_PRIM_TRIANGLES || kind == GFX_PRIM_EDGES) memcpy(imap, G(d->indices), (size_t)isize * nidx);
+			else { uint32_t *ip = imap; for (uint32_t t = 0; t < ntri; t++) { gfx_prim_tri(d->prim, t, pos); for (int k = 0; k < 3; k++) *ip++ = index_at(d, pos[k]); } }
+			SDL_UnmapGPUTransferBuffer(gpu(), iring_xfer);
+			iring_off = iring_pos * 4; iring_pos += iwords;
+		}
 	} else {
 		GfxVertexPacker pk; gfx_vertex_packer_init(&pk, d, vl, (int)npa);
 		if (indexed) {
@@ -6692,7 +6838,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	}
 	if (nwin || nldst_mem) {   /* each window into the LDST ring (guest memory as it is now: the batch's copy pass uploads it), or the one already there */
 		if (!wring) {
-			SDL_GPUBufferCreateInfo wci = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = WRING_WORDS * 4 };
+			SDL_GPUBufferCreateInfo wci = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = WRING_WORDS * 4 }; wci.props = ring_props();
 			wring = SDL_CreateGPUBuffer(gpu(), &wci);
 			SDL_GPUTransferBufferCreateInfo wxci = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = WRING_WORDS * 4 };
 			wring_xfer = SDL_CreateGPUTransferBuffer(gpu(), &wxci);
@@ -7215,6 +7361,26 @@ static void auto_scale(void) {
 	if (n > top) n = top;
 	auto_want = n;   /* (applied at the next scene's start) */
 }
+/* RECOMP_PRESENT_CHECK=1: the flips whose buffer got no drawing since it was last shown (the picture of two or three flips
+ * ago comes back for one: the screen flickers), and the next drawing into it, that came too late; a count every 600 flips */
+static int present_check(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_PRESENT_CHECK"); v = e && *e && *e != '0'; } return v; }
+static struct { uint32_t base; uint64_t t; } pc_late; static unsigned pc_flips, pc_stale, pc_back;
+static void present_check_flip(uint64_t gen, uint32_t base) {
+	static struct { uint32_t base; uint64_t gen; } seen[4]; static uint64_t last; static int next;
+	int k = 0; while (k < 4 && seen[k].base != base) k++;
+	if (k == 4) { k = next++ & 3; seen[k].base = base; seen[k].gen = 0; }
+	const int back = gen < last, stale = seen[k].gen == gen;
+	if (back) { pc_back++; pc_late.base = base; pc_late.t = us_now(); }
+	pc_stale += (unsigned)stale;
+	if (back) fprintf(stderr, "    present check: flip %u to %#x goes back (gen %llu, shown before it %llu)%s, scene open %d into %#x\n", pc_flips, base, (unsigned long long)gen, (unsigned long long)last, stale ? ", nothing drawn since its last showing" : "", scene_open, scene_target.data);
+	if (back) { extern void flip_trace_dump(void); flip_trace_dump(); }
+	seen[k].gen = last = gen;
+	if (++pc_flips % 600 == 0) fprintf(stderr, "    present check: %u flips, %u back, %u with nothing new, %u pictures kept\n", pc_flips, pc_back, pc_stale, n_held);
+}
+static void present_check_scene(uint32_t base) {
+	if (!pc_late.t || pc_late.base != base) return;
+	fprintf(stderr, "    present check: the drawing into %#x began %.2f ms after that flip\n", base, (us_now() - pc_late.t) / 1e3); pc_late.t = 0;
+}
 void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch, uint32_t format) {
 	auto_scale();
 	fsr_update();   /* (FSR's setting, once a frame) */
@@ -7250,6 +7416,12 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		n_batch_draws = n_batch_cmd = n_batch_pass = n_batch_fetch = n_fetch_narrowed = n_batch_views = n_views_hoisted = n_views_inorder = n_views_alone = 0; n_flush_why = 0; t_flush = 0;
 		__atomic_store_n(&n_gpu_draws, 0, __ATOMIC_RELAXED); __atomic_store_n(&n_fallback, 0, __ATOMIC_RELAXED); n_fallback_why = 0; n_shader_builds = n_vring_wraps = 0; n_tex_uploads = n_tex_bc = 0; t_total = t_vfetch = t_texhash = t_texup = t_tsync = t_view = t_submit = t_shader = t_pipe = t_bind = t_setup = t_vbuf = t_pass = t_map = t_acq = t_scene_sync = 0;
 	}
+	if (vstat_on() && gpu_frame_no % 600 == 599) {
+		static int say = -1; if (say < 0) say = getenv("RECOMP_GPU_STATS") || vstat_verify();
+		if (say) fprintf(stderr, "    gpu: static vertex data: %.1f KB a frame from it, %.1f KB through the rings; %d ranges, %.1f + %.1f MB used, %u sent back by a write, %u writes missed\n",
+			n_stat_hit / 600.0 / 1024, n_stat_ring / 600.0 / 1024, stat_n, stat_pos[0] / 262144.0, stat_pos[1] / 262144.0, (unsigned)n_stat_lost, (unsigned)n_stat_missed);
+		n_stat_hit = n_stat_ring = n_stat_lost = 0;
+	}
 	gpu_live_present(); gpu_frame_no++;   /* textures are re-checked against guest memory from here on */
 	tex_frame_clock[0] = tex_frame_clock[1]; tex_frame_clock[1] = tex_clock;
 	if (gpu()) recipes_step();
@@ -7266,6 +7438,8 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		}
 		if (e) e->used = ++target_clock; else e = get_target(&t);
 		e->shown = gpu_frame_no + 1;
+		const int hold = flip_made(base); flip_w = width;
+		if (present_check()) present_check_flip(hold >= 0 ? held[hold].gen : e->gen, base);
 		static const char *dump = (const char *)1; if (dump == (const char *)1) dump = getenv("RECOMP_GPU_DUMP_PRESENT");
 		static int shots = -1; if (shots < 0) shots = getenv("RECOMP_SHOT") != 0;
 		if (dump && e->color && (e->kind == TK_U8 || e->kind == TK_U8S) && (!shots || gfx_soft_shot_due())) {   /* (what the GPU drew last: a replay may have restored guest memory over it since); with RECOMP_SHOT, on the shot frames, "%u" in the path the frame */   /* RECOMP_GPU_DUMP_PRESENT=path: the frame at the render scale (guest memory and RECOMP_SHOT hold it at 1x), overwritten each present */
@@ -7291,7 +7465,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		 * plain forms of a format: Vulkan does. Through guest memory instead, Killzone's windowed frames each cost a download
 		 * and a wait for the whole frame, and the window showed the 1x frame at any render scale (2026-10-26) */
 		static int srgb_copy = -1; if (srgb_copy < 0) { const char *dv = SDL_GetGPUDeviceDriver(gpu()); srgb_copy = dv && !strcmp(dv, "vulkan"); }
-		const int via_gpu = e->gpu_dirty && !gfx_soft_shot_due() && format == 0 && window_active() && window_gpu_direct_present() && !no_gpu_present && (e->kind != TK_U8S || srgb_copy);
+		const int via_gpu = (e->gpu_dirty || hold >= 0) && !gfx_soft_shot_due() && format == 0 && window_active() && window_gpu_direct_present() && !no_gpu_present && (e->kind != TK_U8S || srgb_copy);
 		hist_record(base, e, TSX(e, width), TSY(e, height), via_gpu);
 		{ const int m = __atomic_exchange_n(&hist_save_mark, 0, __ATOMIC_ACQ_REL); if (m) hist_save(m); }
 		{ static long at = -2; if (at == -2) { const char *v = getenv("RECOMP_FRAME_HISTORY_SAVE_AT"); at = v ? atol(v) : -1; }   /* RECOMP_FRAME_HISTORY_SAVE_AT=frame: F5's save without a window (tests) */
@@ -7300,9 +7474,12 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 			/* the frame goes to the window from the GPU texture: no fence wait, encode and re-upload
 			 * per frame. Guest memory keeps the frame before this one until something reads it (a
 			 * shot, a texture over it, a CPU write: each syncs first) */
-			window_present_gpu(e->color, TSX(e, width), TSY(e, height), e->kind == TK_U8S); gfx_soft_skip_window = 1;
+			if (hold >= 0) { window_show_kept(held[hold].slot); held[hold].full = 0; }
+			else window_present_gpu(e->color, TSX(e, width), TSY(e, height), e->kind == TK_U8S);
+			gfx_soft_skip_window = 1;
 		} else if (!window_active() && !gfx_soft_shot_due() && format == 0 && present_nosync()) { /* headless default (2026-11-07): the frame stays on the GPU, as it does with a window; RECOMP_GPU_PRESENT_NOSYNC=0 presents through guest memory (a download and a wait per frame) */ }
 		else { sync_why = "(present)"; target_sync_for_cpu(e); }   /* guest memory must hold what the GPU rendered before anything reads it below */
+		if (hold >= 0 && held[hold].full) held_drop(hold);
 	}
 	if (hitch_log() || metrics_costs_wanted()) {   /* this frame's first-use work and waits, for display.c's hitch line and the full overlay; then the counters start the next frame (RECOMP_GPU_STATS, if also on, zeroed them above already: run one or the other) */
 		GfxGpuFrameCosts c = { .draws = __atomic_load_n(&n_gpu_draws, __ATOMIC_RELAXED), .fallback = __atomic_load_n(&n_fallback, __ATOMIC_RELAXED), .shaders = n_shader_builds, .pipes = n_pipe_builds, .tex_uploads = n_tex_uploads, .tex_new = n_tex_new,

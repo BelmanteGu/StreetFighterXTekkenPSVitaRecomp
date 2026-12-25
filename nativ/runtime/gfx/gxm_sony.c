@@ -21,6 +21,7 @@
 #include "gfx.h"
 #include "gfx_coverage.h"
 #include "gaps.h"   /* GAPS-01 */
+void flip_trace(const char *what, uint32_t a, uint32_t b);   /* gfx_dispatch.c */
 
 /* RECOMP_LOG_CLIP: each scene's valid region, every sceGxmSetRegionClip and the context clip at a scene's first draw */
 static int clip_log(void) { static int v = -1; if (v < 0) v = getenv("RECOMP_LOG_CLIP") != 0; return v; }
@@ -624,9 +625,21 @@ static void begin_scene(uint32_t rt, uint32_t cs, uint32_t ds_load, uint32_t ds_
 			        rt, rtw, rth, t.ms_x, t.ms_y, t.data, t.width, t.height, t.scale_mode, t.ds_data, t.ds_stride);
 		}
 	}
+	flip_trace("Begin", t.data, t.width);
 	gfx_begin_scene(&t);
 }
-static void o_begin_scene(Cpu *c) { begin_scene(A2, STK(2), STK(3), STK(3), A3); }
+/* the display buffers by their sync object: the surface of the last scene begun with it as its fragment sync object, which is
+ * the one a display queue entry names for the buffer it shows */
+static struct { uint32_t sync, base; } sync_surf[8]; static int nsync_surf;
+static void sync_surface(uint32_t sync, uint32_t cs) {
+	if (!sync || !cs) return;
+	const uint32_t base = RD32(cs + 8) & ~3u; int i = 0;
+	while (i < nsync_surf && sync_surf[i].sync != sync) i++;
+	if (i == nsync_surf) { if (nsync_surf < 8) nsync_surf++; else i = 0; }
+	sync_surf[i].sync = sync; sync_surf[i].base = base;
+}
+static uint32_t sync_base(uint32_t sync) { for (int i = 0; i < nsync_surf; i++) if (sync && sync_surf[i].sync == sync) return sync_surf[i].base; return 0; }
+static void o_begin_scene(Cpu *c) { sync_surface(STK(1), STK(2)); begin_scene(A2, STK(2), STK(3), STK(3), A3); }
 static void o_begin_scene_ex(Cpu *c) {
 	if (clip_log()) {
 		uint32_t rt = A2, l = STK(3), st = STK(4);
@@ -635,6 +648,7 @@ static void o_begin_scene_ex(Cpu *c) {
 		if (l) fprintf(stderr, "    clip:   load  %08x %08x %08x %08x %08x %08x\n", RD32(l), RD32(l + 4), RD32(l + 8), RD32(l + 12), RD32(l + 16), RD32(l + 20));
 		if (st) fprintf(stderr, "    clip:   store %08x %08x %08x %08x %08x %08x\n", RD32(st), RD32(st + 4), RD32(st + 8), RD32(st + 12), RD32(st + 16), RD32(st + 20));
 	}
+	sync_surface(STK(1), STK(2));
 	begin_scene(A2, STK(2), STK(3), STK(4), A3);
 }
 /* sceGxmSetRegionClip(context, mode, xMin, yMin, xMax, yMax): logged with its caller (RECOMP_LOG_CLIP) */
@@ -647,7 +661,7 @@ static void o_set_region_clip(Cpu *c) {
 /* sceGxmEndScene(context, vertex notification, fragment notification): the scene is drawn when the
  * renderer's end_scene returns; Sony's EndScene then kicks it, and the kick's completion (gpu.c)
  * writes its notifications and status words */
-static void o_end_scene(Cpu *c) { gfx_end_scene(); }
+static void o_end_scene(Cpu *c) { flip_trace("End", 0, 0); gfx_end_scene(); }
 
 /* sceGxmFinish(context): everything drawn back in guest memory (the game may read its render targets). Sony's Finish then
  * polls four words of the GPU's progress until each equals its value (the context's +0x3fc/+0x420/+0x444/+0x47c: the
@@ -895,7 +909,7 @@ static void o_transfer_fill(Cpu *c) {
 
 /* sceGxmDisplayQueueAddEntry: the game's frame is done, on the thread that drew it (the flip itself lands later, on the
  * display queue's thread: gfx_present) -- the motion vectors' frame boundary (gfx_gpu.c mv_frame_end) */
-static void o_display_queue(Cpu *c) { (void)c; gfx_frame_queued(); }
+static void o_display_queue(Cpu *c) { extern void gfx_flip_queued(uint32_t base); const uint32_t base = sync_base(A1); flip_trace("AddEntry", base, A1); gfx_flip_queued(base); gfx_frame_queued(); }
 static const HleEntry observers[] = {
 	{"sceGxmFinish", o_finish}, {"sceGxmShaderPatcherRegisterProgram", o_register_program},
 	{"sceGxmDraw", o_draw}, {"sceGxmDrawInstanced", o_draw_instanced}, {"sceGxmDrawPrecomputed", o_draw_precomputed},

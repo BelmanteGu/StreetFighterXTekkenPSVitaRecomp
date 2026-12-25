@@ -15,7 +15,7 @@ uint8_t *recomp_mem = arena;
 uint32_t recomp_watch_lo = 0xffffffffu, recomp_watch_hi = 0;
 void recomp_watch_write(uint32_t a, uint32_t v, int width) { (void)a; (void)v; (void)width; }
 
-enum { EV_BEGIN = 1, EV_DRAW, EV_END, EV_PRESENT, EV_WRITING, EV_SYNC };
+enum { EV_BEGIN = 1, EV_DRAW, EV_END, EV_PRESENT, EV_WRITING, EV_SYNC, EV_FLIPQ };
 typedef struct { int ev; uint32_t arg; pthread_t th; uint32_t word; } Ev;   /* word: the kick's fragment word when it happened */
 static Ev evs[4096]; static int nev; static pthread_mutex_t ev_m = PTHREAD_MUTEX_INITIALIZER;
 #define KICK_WORD 0x100u
@@ -34,6 +34,9 @@ void gfx_gpu_guest_written(uint32_t addr, uint32_t len) { (void)addr; (void)len;
 void gfx_gpu_guest_reading(uint32_t addr, uint32_t len) { (void)addr; (void)len; }
 void gfx_gpu_sync_all(void) { ev(EV_SYNC, 0); gfx_guest_writing(0x200, 4); }   /* (a nested entry point, from inside the lock) */
 void gfx_gpu_finish(void) { ev(EV_SYNC, 0); }
+void gfx_gpu_flip_queued(uint32_t base) { ev(EV_FLIPQ, base); }
+int gfx_gpu_flip_held(uint32_t base) { (void)base; return 0; }
+void plat_thread_name(char *b, size_t n) { if (n) *b = 0; }
 void window_queue_wait(void) {}
 void big_cores_hold(void) {}
 void gfx_gpu_frame_queued(void) {}
@@ -122,6 +125,14 @@ static int mode_async(void) {   /* RECOMP_GFX_ASYNC=1 */
 	/* a nested entry point from inside the lock (gfx_sync_to_guest -> the backend -> gfx_guest_writing) */
 	nev = 0; gfx_sync_to_guest();
 	check("async: a nested entry point inside the lock returns (no self-deadlock)", nev == 2 && evs[0].ev == EV_SYNC && evs[1].ev == EV_WRITING);
+	/* a flip queued between two scenes on its buffer reaches the backend between them */
+	nev = 0; draw_us = 2000;
+	for (int s = 0; s < 2; s++) {
+		gfx_begin_scene(&t); GfxDraw d; memset(&d, 0, sizeof d); gfx_draw(&d); gfx_end_scene();
+		if (!s) gfx_flip_queued(0x2000);
+	}
+	gfx_async_settle(); gfx_flip_queued(0);
+	check("async: a queued flip stays in order with the scenes around it; an unknown buffer's is dropped", nev == 7 && evs[2].ev == EV_END && evs[3].ev == EV_FLIPQ && evs[3].arg == 0x2000 && evs[4].ev == EV_BEGIN && pthread_equal(evs[3].th, evs[0].th));
 	return 0;
 }
 static int mode_sync(const char *why) {   /* RECOMP_GFX_ASYNC=0, or headless */
