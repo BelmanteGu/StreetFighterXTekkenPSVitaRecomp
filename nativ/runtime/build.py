@@ -237,7 +237,7 @@ def main(argv):
         o = os.path.join(OBJ, os.path.splitext(os.path.basename(s))[0] + ".o")
         # RECOMP_GUEST_CODE: generated code, where rt.h declares the arena base const (see there; BUILD-03); in the
         # stamp, so an object compiled without it is rebuilt
-        guest = ["-DRECOMP_GUEST_CODE"] if s in header else []
+        guest = ["-DRECOMP_GUEST_CODE"] + (["-DRECOMP_NO_WATCH"] if ANDROID else []) if s in header else []   # (rt.h WATCHED)
         ins = (rt, header[s]) if s in header else (rt,); now = " ".join([digest(*ins)] + guest)
         try: was = open(o + ".in").read().strip()
         except OSError: was = None

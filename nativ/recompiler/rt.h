@@ -52,9 +52,18 @@ extern const char *recomp_import_name(uint32_t addr);   /* the import a stub add
  * vita-recomp-kit documents in its armrecomp.h rdv/wrv accessors. These are typed volatile
  * accesses, not memcpy: memcpy lets the optimizer cache and hoist. Bulk NEON copies still go
  * through memcpy on G(a). (N01b-10 difference 1.) */
-static inline uint32_t RD32(uint32_t a) { return *(volatile uint32_t *)(G(a)); }
-static inline uint16_t RD16(uint32_t a) { return *(volatile uint16_t *)(G(a)); }
-static inline uint8_t RD8(uint32_t a) { return *(volatile uint8_t *)(G(a)); }
+/* a type of its own for them, one the guest's registers (Cpu's uint32_t fields) don't have: with the same type the
+ * compiler has to take every guest load and store for a possible access to a register or a flag, so each one is written
+ * back before and read again after. _BitInt(32) is another scalar type to its alias analysis, and the same 32-bit access
+ * (SF X Tekken, a hot function: 575 instructions -> 465). Guest code on clang; elsewhere the plain types. */
+#if defined(RECOMP_GUEST_CODE) && defined(__clang__) && __clang_major__ >= 15
+typedef unsigned _BitInt(32) GuestW32; typedef unsigned _BitInt(16) GuestW16; typedef unsigned _BitInt(8) GuestW8;
+#else
+typedef uint32_t GuestW32; typedef uint16_t GuestW16; typedef uint8_t GuestW8;
+#endif
+static inline uint32_t RD32(uint32_t a) { return *(volatile GuestW32 *)(G(a)); }
+static inline uint16_t RD16(uint32_t a) { return *(volatile GuestW16 *)(G(a)); }
+static inline uint8_t RD8(uint32_t a) { return *(volatile GuestW8 *)(G(a)); }
 /* ordered loads (recomp.py SYNC_MN: in lock-free code): no later load is satisfied before this one -- an acquire load
  * (LDAPR on an Apple core, a plain mov on x86); an unaligned address takes a plain load and a load fence */
 static inline uint32_t RD32A(uint32_t a) { if (a & 3) { uint32_t v = RD32(a); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; } return __atomic_load_n((uint32_t *)G(a), __ATOMIC_ACQUIRE); }
@@ -64,11 +73,18 @@ static inline uint8_t RD8A(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_A
  * (P0b: who writes the worker's CAS state word). lo=hi=0 disables (one unsigned compare). */
 extern uint32_t recomp_watch_lo, recomp_watch_hi;
 extern void recomp_watch_write(uint32_t a, uint32_t v, int width);
-static inline void WR32(uint32_t a, uint32_t v) { if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, v, 4); *(volatile uint32_t *)(G(a)) = v; }
-static inline void WR16(uint32_t a, uint16_t v) { if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, v, 2); *(volatile uint16_t *)(G(a)) = v; }
-static inline void WR8(uint32_t a, uint8_t v) { if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, v, 1); *(volatile uint8_t *)(G(a)) = v; }
+/* RECOMP_NO_WATCH (build.py: an Android build's game code): the stores without that check. Two loads, a subtraction and a
+ * compare a store, in every function: a third of the game's machine code, for a diagnostic a phone never runs. */
+#ifdef RECOMP_NO_WATCH
+#define WATCHED(a) 0
+#else
+#define WATCHED(a) ((a) - recomp_watch_lo < recomp_watch_hi)
+#endif
+static inline void WR32(uint32_t a, uint32_t v) { if (WATCHED(a)) recomp_watch_write(a, v, 4); *(volatile GuestW32 *)(G(a)) = v; }
+static inline void WR16(uint32_t a, uint16_t v) { if (WATCHED(a)) recomp_watch_write(a, v, 2); *(volatile GuestW16 *)(G(a)) = v; }
+static inline void WR8(uint32_t a, uint8_t v) { if (WATCHED(a)) recomp_watch_write(a, v, 1); *(volatile GuestW8 *)(G(a)) = v; }
 static inline uint64_t RD64(uint32_t a) { return *(volatile uint64_t *)(G(a)); }
-static inline void WR64(uint32_t a, uint64_t v) { if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, (uint32_t)v, 8); *(volatile uint64_t *)(G(a)) = v; }
+static inline void WR64(uint32_t a, uint64_t v) { if (WATCHED(a)) recomp_watch_write(a, (uint32_t)v, 8); *(volatile uint64_t *)(G(a)) = v; }
 
 /* condition codes (capstone's ARM_CC_*: EQ=1 .. LE=14, AL=15) */
 static inline int COND(Cpu *c, int cc) {
@@ -126,8 +142,13 @@ static inline void VMRS_APSR(Cpu *c) {
 	c->n = c->fpscr >> 31; c->z = (c->fpscr >> 30) & 1; c->c = (c->fpscr >> 29) & 1; c->v = (c->fpscr >> 28) & 1;
 }
 /* float-to-int conversions saturate and truncate (vcvt.s32/u32.f32 round toward zero) */
+#if defined(__aarch64__) && defined(RECOMP_GUEST_CODE)   /* (the instruction: it saturates, and a NaN gives 0) */
+static inline int32_t F2S(double x) { int32_t r; __asm__("fcvtzs %w0, %d1" : "=r"(r) : "w"(x)); return r; }
+static inline uint32_t F2U(double x) { uint32_t r; __asm__("fcvtzu %w0, %d1" : "=r"(r) : "w"(x)); return r; }
+#else
 static inline int32_t F2S(double x) { if (x != x) return 0; if (x >= 2147483647.0) return 0x7fffffff; if (x <= -2147483648.0) return (int32_t)0x80000000; return (int32_t)x; }
 static inline uint32_t F2U(double x) { if (x != x || x <= 0) return 0; if (x >= 4294967295.0) return 0xffffffffu; return (uint32_t)x; }
+#endif
 
 /* exclusive access (ldrex/strexd): a per-thread monitor holding the address and the value the
  * load saw; the store is a compare-and-swap against that value (fails if another thread changed it
@@ -164,7 +185,7 @@ static inline uint32_t STREX(uint32_t a, uint32_t v) {
 	uint32_t expect = recomp_excl_val;
 	int ok = __atomic_compare_exchange_n((uint32_t *)G(a), &expect, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
 	if (ok == 0) {
-		if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, v, 5);   /* 5 = the STREX store */
+		if (WATCHED(a)) recomp_watch_write(a, v, 5);   /* 5 = the STREX store */
 		if (recomp_excl_seq != recomp_switch_seq)
 			recomp_watch_write(a, v, 20);   /* 20 = the stale-monitor success: a switch happened since the ldrex */
 	}
@@ -190,7 +211,7 @@ static inline uint32_t STREXD(uint32_t a, uint64_t v) {
 	uint64_t expect = recomp_excl_val64;
 	int ok = __atomic_compare_exchange_n((uint64_t *)G(a), &expect, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
 	if (ok == 0) {
-		if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, (uint32_t)v, 9);   /* 9 = the STREXD store */
+		if (WATCHED(a)) recomp_watch_write(a, (uint32_t)v, 9);   /* 9 = the STREXD store */
 		if (recomp_excl_seq != recomp_switch_seq)
 			recomp_watch_write(a, (uint32_t)v, 20);   /* 20 = the stale-monitor success */
 	}
@@ -215,7 +236,7 @@ static inline uint32_t STREX##N(uint32_t a, uint32_t v) { \
 	T expect = (T)recomp_excl_val; \
 	int ok = __atomic_compare_exchange_n((T *)G(a), &expect, (T)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1; \
 	if (ok == 0) { \
-		if (a - recomp_watch_lo < recomp_watch_hi) recomp_watch_write(a, v, W);   /* W = the narrow STREX store */ \
+		if (WATCHED(a)) recomp_watch_write(a, v, W);   /* W = the narrow STREX store */ \
 		if (recomp_excl_seq != recomp_switch_seq) \
 			recomp_watch_write(a, v, 20);   /* 20 = the stale-monitor success */ \
 	} \
@@ -230,10 +251,24 @@ static inline float FZF(float x) {   /* and NaNs become the default NaN (NEON's 
 	else if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffff)) b = 0x7fc00000u;
 	memcpy(&x, &b, 4); return x;
 }
+/* On AArch64 the processor does it: recomp_runfast sets FPCR.FZ and .DN on every host thread that runs guest code, so an
+ * operation's operands and result are flushed, and its NaN is the default one, with nothing to add. The compiled form of
+ * FZF around every lane kept the compiler from using vectors: a 60-instruction sine of SF X Tekken's was 5,800. FZFX keeps
+ * the explicit form for a value that is only moved. (Tests that run guest code without recomp_runfast don't define
+ * RECOMP_GUEST_CODE.) RECOMP_SOFT_FZ: the explicit form everywhere. */
+#define FZFX(x) (FZF)(x)
+#if defined(__aarch64__) && defined(RECOMP_GUEST_CODE) && !defined(RECOMP_SOFT_FZ)
+#define RECOMP_HW_FZ 1
+#include <arm_neon.h>
+#define FZF(x) ((float)(x))
+#endif
 static inline float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
 static inline uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
 /* VRSQRTE.F32: the ARMv7 ARM's FPRSqrtEstimate (bit-exact) */
 static inline uint32_t RSQRTE_F32(uint32_t b) {
+#ifdef RECOMP_HW_FZ
+	return F2B(vrsqrtes_f32(B2F(b)));   /* the same estimate (the ARM ARM's table is ARMv7's) */
+#endif
 	uint32_t sign = b & 0x80000000u, exp = (b >> 23) & 0xff, frac = b & 0x7fffff;
 	if (exp == 0xff && frac) return 0x7fc00000u;               /* NaN */
 	if (exp == 0) return sign | 0x7f800000u;                    /* zero, flushed denormal: inf */
@@ -290,6 +325,9 @@ static inline uint16_t F2H(uint32_t f) {
 }
 /* VRECPE.F32: the ARMv7 ARM's FPRecipEstimate (a 9-bit table-free estimate, bit-exact) */
 static inline uint32_t RECPE_F32(uint32_t b) {
+#ifdef RECOMP_HW_FZ
+	return F2B(vrecpes_f32(B2F(b)));
+#endif
 	uint32_t sign = b & 0x80000000u, exp = (b >> 23) & 0xff, frac = b & 0x7fffff;
 	if (exp == 0xff && frac) return 0x7fc00000u;               /* NaN -> default NaN */
 	if (exp == 0) return sign | 0x7f800000u;                    /* zero, flushed denormal -> inf */
@@ -343,12 +381,18 @@ static inline int64_t RSHR64_S(int64_t v, int n) { return n >= 64 ? 0 : (v >> n)
 /* NEON VMAX/VMIN.F32 (FPMax/FPMin with the standard FPSCR): any NaN gives the default NaN; equal
  * values (the two zeros) take the sign that wins (+0 for max, -0 for min); denormals flushed */
 static inline uint32_t FMAX_F32(uint32_t a, uint32_t b) {
+#ifdef RECOMP_HW_FZ
+	float m; __asm__("fmax %s0, %s1, %s2" : "=w"(m) : "w"(B2F(a)), "w"(B2F(b))); return F2B(m);
+#endif
 	float x = FZF(B2F(a)), y = FZF(B2F(b));
 	if (x != x || y != y) return 0x7fc00000u;
 	if (x == y) return F2B(x) & F2B(y);
 	return F2B(x > y ? x : y);
 }
 static inline uint32_t FMIN_F32(uint32_t a, uint32_t b) {
+#ifdef RECOMP_HW_FZ
+	float m; __asm__("fmin %s0, %s1, %s2" : "=w"(m) : "w"(B2F(a)), "w"(B2F(b))); return F2B(m);
+#endif
 	float x = FZF(B2F(a)), y = FZF(B2F(b));
 	if (x != x || y != y) return 0x7fc00000u;
 	if (x == y) return F2B(x) | F2B(y);

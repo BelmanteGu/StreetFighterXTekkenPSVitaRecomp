@@ -4125,7 +4125,8 @@ static int view_fmt_index(SDL_GPUTextureFormat f) { for (int i = 0; i < NVIEWFMT
  * format isn't exact), a depth view, or an unsupported narrow format on this GPU */
 static SDL_GPUTextureFormat view_format(int from_depth, int mode, int src_kind, int filtered) {
 	SDL_GPUTextureFormat f = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
-	if (!view_fast_on() || from_depth || filtered) return f;
+	if (!view_fast_on() || from_depth || (filtered && !usse_spirv_fast())) return f;   /* (the fast mode, a phone's: filtered views too. The filter's rounding differs in the last bit, and a Mali-G52 took ~10 cycles for one
+	                                                                                    * RGBA32F filtered read: SF X Tekken's composite, three of them a pixel over the screen, was 8 of its frame's 20 million cycles) */
 	switch (mode) {
 	case 3: case 5: case 9: f = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM; break;
 	case 4: case 10: f = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM; break;
@@ -4533,7 +4534,9 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
 	if (dbest) dbest->keep = 1;
 	if (!best && !dbest) return 0;   /* (after the filter: a depth surface it ruled out, with no colour target here, went on to read best->kind of a null best -- Uncharted, right after an F2 had dropped every target) */
 	int ex = best && best->addr == tex->data && (best->kind == TK_U8 || best->kind == TK_U8S) && (best->format & 0xF1800000u) == 0 && ((best->format >> 20) & 3) == 0
-	         && (tex->format & ~0x30000u) == 0x0c000000u && ((tex->u_mode >> 4) & 3) == 0 && tex->width == best->width && tex->height == best->height;   /* (the texture's gamma bits aside: the shader's sRGB masks handle them) */
+	         && ((tex->format & ~0x30000u) == 0x0c000000u || ((tex->format & ~0xff8000u) == 0x0c000000u && gfx_texture_levels(tex) == 1))
+	         && ((tex->u_mode >> 4) & 3) == 0 && tex->width == best->width && tex->height == best->height;   /* (the texture's gamma bits aside: the shader's sRGB masks handle them; and, with one level, its mip filter and LOD bias (bits 15, 18-23), which choose
+	                                                                                                           * between levels: SF X Tekken samples its scene and bloom targets with bit 15, and each was copied, whole, to a view first) */
 	{	/* RECOMP_GPU_TRACE_ADDR=hexaddr: a texture over that address -- which target or depth surface it resolves to, every
 		 * candidate with its format, size, kind and age (a stale entry over reused memory read in another format) */
 		static uint32_t ta = 1; if (ta == 1) { const char *v = getenv("RECOMP_GPU_TRACE_ADDR"); ta = v ? (uint32_t)strtoul(v, 0, 16) : 0; }
@@ -4590,6 +4593,8 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
 				const uint64_t want = snap2 ? best->snap_gen : best->gen;   /* (a view of the snapshot: its own generation) */
 				if (v->view_src != best || v->view_gen != want || v->view_depth) {
 					if (trace_sync()) fprintf(stderr, "gpu trace: view of target %#x fmt %#x %ux%u (mode %d) for texture %#x fmt %#x %ux%u u%#x (rebuilt)\n", best->addr, best->format, best->width, best->height, mode, tex->data, tex->format, tex->width, tex->height, tex->u_mode);
+					if (!v->view_src) { static int said; if (said++ < 40) fprintf(stderr, "    gpu: view: target %#x fmt %#x %ux%u type %d kind %d read as texture %#x fmt %#x %ux%u u %#x (mode %d, offset %u, stride %u/%u, swizzle %u%u%u%u, filter %d, format %d)\n",
+						best->addr, best->format, best->width, best->height, best->type, best->kind, tex->data, tex->format, tex->width, tex->height, tex->u_mode, mode, u.off_bytes, u.tex_stride, u.tgt_stride, u.swz[0], u.swz[1], u.swz[2], u.swz[3], vfilt, (int)vfmt); }
 					if (view_render(v, snap2 ? best->snap : best->color, 0, &u)) { v->view_src = best; v->view_gen = want; v->view_depth = 0; } else v = 0;
 				}
 				if (v) return v;
