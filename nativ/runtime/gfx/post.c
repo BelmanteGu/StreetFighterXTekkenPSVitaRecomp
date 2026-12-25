@@ -123,7 +123,7 @@ static int setup(SDL_GPUDevice *gpu, SDL_GPUTextureFormat swap_fmt) {
 		if (vs && fs_fxaa) p_fxaa = pipeline(gpu, fs_fxaa, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
 		if (!vs || !fs_fxaa || !fs_cas || !smp || !p_fxaa) { SDL_Log("post: FXAA/CAS unavailable (%s): plain blit", SDL_GetError()); broken = 1; return 0; }
 	}
-	if (cas_fmt != swap_fmt) {
+	if (swap_fmt != SDL_GPU_TEXTUREFORMAT_INVALID && cas_fmt != swap_fmt) {
 		if (p_cas) SDL_ReleaseGPUGraphicsPipeline(gpu, p_cas);
 		p_cas = pipeline(gpu, fs_cas, swap_fmt); cas_fmt = swap_fmt;
 		if (!p_cas) { SDL_Log("post: CAS pipeline unavailable (%s): plain blit", SDL_GetError()); broken = 1; return 0; }
@@ -151,15 +151,30 @@ static void pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *dst, SDL_GPULoadOp l
 	SDL_EndGPURenderPass(rp);
 }
 
-/* the frame src (sw x sh, `levels` mip levels: window.c gives a frame over twice the window's size a mip
+extern int gfx_gpu_fsr_active(void);
+static int aa_on(void) {   /* (FSR anti-aliases the 3D frame itself: FXAA over it would only blur) */
+	const char *e = getenv("RECOMP_POST_AA");
+	return e ? atoi(e) != 0 : settings_int("post_aa", DEFAULT_POST_AA) != 0 && !gfx_gpu_fsr_active();
+}
+/* window.c's copy of the game's frame, smoothed on the way (FXAA straight into the copy, level 0): the picture is read and
+ * written once instead of twice. 1: done, and post_present is told so (smooth); 0: nothing done, the caller copies.
+ * On a phone these whole-picture passes are what costs: four of them took 4 of the 11 million GPU cycles of a Street
+ * Fighter X Tekken frame at 1080p on an Xclipse 920. RECOMP_POST_PASSES=all: each step in its own pass, as before */
+static int separate(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_POST_PASSES"); v = e && !strcmp(e, "all"); } return v; }
+int post_copy_smooth(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, SDL_GPUTexture *dst, uint32_t w, uint32_t h) {
+	if (separate() || !aa_on() || !setup(gpu, SDL_GPU_TEXTUREFORMAT_INVALID)) return 0;
+	pass(cmd, dst, SDL_GPU_LOADOP_DONT_CARE, p_fxaa, src, 0, 0, (float)w, (float)h, 0);
+	return 1;
+}
+
+/* (smooth: src went through post_copy_smooth.) The frame src (sw x sh, `levels` mip levels: window.c gives a frame over twice the window's size a mip
  * chain to downsample through) presented into the swapchain's rect (dx, dy, dw, dh) from its source
  * rect (px, py, pw, ph). 1: done (cleared outside the rect, as the plain blit does); 0: nothing done --
  * post-processing off or unavailable, the caller blits. */
-int post_present(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, uint32_t sw, uint32_t sh, uint32_t levels,
+int post_present(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, int smooth, uint32_t sw, uint32_t sh, uint32_t levels,
                  float px, float py, float pw, float ph, SDL_GPUTexture *swap, SDL_GPUTextureFormat swap_fmt, float dx, float dy, float dw, float dh) {
-	const char *e = getenv("RECOMP_POST_AA"), *k = getenv("RECOMP_SHARPEN");
-	extern int gfx_gpu_fsr_active(void);
-	int aa = e ? atoi(e) != 0 : settings_int("post_aa", DEFAULT_POST_AA) != 0 && !gfx_gpu_fsr_active();   /* (FSR anti-aliases the 3D frame itself: FXAA over it would only blur) */
+	const char *k = getenv("RECOMP_SHARPEN");
+	int aa = !smooth && aa_on();
 	float sharp = k ? (float)atof(k) : (float)settings_float("sharpen", DEFAULT_SHARPEN);
 	if (sharp < 0) sharp = 0; if (sharp > 1) sharp = 1;
 	if ((!aa && sharp <= 0) || !src || dw < 1 || dh < 1 || !setup(gpu, swap_fmt)) return 0;
@@ -179,8 +194,11 @@ int post_present(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *
 		SDL_BlitGPUTexture(cmd, &bl);
 		return 1;
 	}
-	/* sharpening at output resolution: scale into a window-sized copy, then CAS into the swapchain's rect */
+	/* sharpening at output resolution. The whole frame, from its full-size level: CAS reads it at the output pixels' places
+	 * through the linear sampler, which gives the values the scaled copy would hold. Else (a crop, a mip level): scale into
+	 * a window-sized copy, then CAS into the swapchain's rect */
 	uint32_t ow = (uint32_t)(dw + 0.5f), oh = (uint32_t)(dh + 0.5f);
+	if (!separate() && lv == 0 && px <= 0 && py <= 0 && pw >= (float)sw && ph >= (float)sh) { pass(cmd, swap, SDL_GPU_LOADOP_CLEAR, p_cas, cur, dx, dy, (float)ow, (float)oh, sharp); return 1; }
 	if (!ensure(gpu, &out_tex, &out_w, &out_h, NULL, ow, oh, 1)) return 0;
 	SDL_GPUBlitInfo bl = { .source = { .texture = cur, .mip_level = lv, .x = (Uint32)px >> lv, .y = (Uint32)py >> lv, .w = (Uint32)pw >> lv, .h = (Uint32)ph >> lv },
 		.destination = { .texture = out_tex, .w = ow, .h = oh }, .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR };

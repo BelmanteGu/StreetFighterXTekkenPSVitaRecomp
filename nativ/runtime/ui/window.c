@@ -853,6 +853,7 @@ void audio_output(int dev, const void *buf, uint32_t bytes) {
  * pictures of flips still queued (window_keep_gpu) */
 #define NGTEX 6
 static SDL_GPUTexture *gtex[NGTEX]; static uint32_t gtw[NGTEX], gth[NGTEX]; static int gkept[NGTEX]; static SDL_GPUFence *gkept_fence[NGTEX]; static int gidx = -1, gshow = -1, gnew;
+static int gsmooth[NGTEX];   /* smoothed as it was copied (post.c post_copy_smooth) */
 static uint32_t gtl[NGTEX];   /* each one's mip levels (window_present_gpu: more than one when it is over twice the window's size) */
 void window_pixel_size(uint32_t *w, uint32_t *h) { *w = win_pw; *h = win_ph; }
 static uint64_t gready_us[NGTEX];   /* when each was handed over (the game's flip, as the GPU backend presents it): RECOMP_LATENCY_LOG */
@@ -972,7 +973,10 @@ static int gtex_slot(uint32_t w, uint32_t h) {
 static SDL_GPUCommandBuffer *gtex_copy(void *src, int n, uint32_t w, uint32_t h, int raw) {   /* src into the slot: recorded, not submitted */
 	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
 	if (!cmd) return 0;
-	if (raw) {
+	extern int post_copy_smooth(SDL_GPUDevice *, SDL_GPUCommandBuffer *, SDL_GPUTexture *, SDL_GPUTexture *, uint32_t, uint32_t);
+	gsmooth[n] = !raw && post_copy_smooth(gpu, cmd, src, gtex[n], w, h);
+	if (gsmooth[n]) { }
+	else if (raw) {
 		/* raw: an sRGB frame (Killzone's). A blit would decode it on the way into this plain texture; a copy moves
 		 * the bytes as they are, which is what the display scans out */
 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
@@ -1039,7 +1043,7 @@ void window_present_gpu(void *src, uint32_t w, uint32_t h, int raw) {
 		pthread_mutex_unlock(&lock);
 		int done = osd_round_trip(src, dst, w, h);
 		pthread_mutex_lock(&lock);
-		if (done) { gidx = n; gnew = 1; new_frame = 0; gready_us[n] = now_us(); } else osd = 0;
+		if (done) { gsmooth[n] = 0; gidx = n; gnew = 1; new_frame = 0; gready_us[n] = now_us(); } else osd = 0;
 	}
 	if (!osd) {
 		SDL_GPUCommandBuffer *cmd = gtex_copy(src, n, w, h, raw);
@@ -1965,8 +1969,8 @@ void window_run(void *(*fn)(void *), void *arg) {
 			uint32_t lv = 0;
 			if (gsrc) while (lv + 1 < gl && ph2 / (float)(2u << lv) >= dh && pw2 / (float)(2u << lv) >= dw) lv++;
 			/* FXAA and sharpening (post.c), or else the plain scaled blit */
-			extern int post_present(SDL_GPUDevice *, SDL_GPUCommandBuffer *, SDL_GPUTexture *, uint32_t, uint32_t, uint32_t, float, float, float, float, SDL_GPUTexture *, SDL_GPUTextureFormat, float, float, float, float);
-			if (!post_present(gpu, cmd, gsrc ? gsrc : src_tex, sw, sh, gsrc ? gl : 1, px, py, pw2, ph2, swap, SDL_GetGPUSwapchainTextureFormat(gpu, win), dx, dy, dw, dh)) {
+			extern int post_present(SDL_GPUDevice *, SDL_GPUCommandBuffer *, SDL_GPUTexture *, int, uint32_t, uint32_t, uint32_t, float, float, float, float, SDL_GPUTexture *, SDL_GPUTextureFormat, float, float, float, float);
+			if (!post_present(gpu, cmd, gsrc ? gsrc : src_tex, gsrc && gshow >= 0 && gsmooth[gshow], sw, sh, gsrc ? gl : 1, px, py, pw2, ph2, swap, SDL_GetGPUSwapchainTextureFormat(gpu, win), dx, dy, dw, dh)) {
 				SDL_GPUBlitInfo blit = {
 					.source = { .texture = gsrc ? gsrc : src_tex, .mip_level = lv, .x = (Uint32)px >> lv, .y = (Uint32)py >> lv, .w = (Uint32)pw2 >> lv, .h = (Uint32)ph2 >> lv },
 					.destination = { .texture = swap, .x = (Uint32)dx, .y = (Uint32)dy, .w = (Uint32)dw, .h = (Uint32)dh },
