@@ -109,6 +109,7 @@ typedef struct Thread {
 	struct Fiber *fiber;         /* the fiber running in its place (fibers, below); 0 while the thread itself runs */
 	pthread_cond_t *fcv; int fgo, fexit; uint32_t fret_arg;   /* the handoff back from its fiber: fgo set and fret_arg its argOnReturn; fexit: the fiber ended the thread */
 	int cb_pending;              /* a callback it owns was notified (callbacks, below) */
+	struct Obj *cbs;             /* the callbacks it owns, in creation order */
 	int signal_pending;          /* _sceKernelWaitSignal/sceKernelSendSignal: a signal waiting to be taken (consumed by the wait) */
 	pthread_mutex_t *wait_m; pthread_cond_t *wait_cv;   /* where it sleeps in a CB wait, for a notifier to wake it */
 	/* the run-slot scheduler (RECOMP_SCHED=vita, below). It belongs to the guest thread, not to a
@@ -829,7 +830,7 @@ typedef struct Waiter {
 	pthread_cond_t *cv;
 	struct Waiter *next, *prev;
 } Waiter;
-typedef struct {
+typedef struct Obj {
 	int kind;
 	uint32_t uid, work, attr;       /* lightweight objects are found by their guest work area; attr bit 0x2000: waiters queued by priority */
 	pthread_mutex_t m;
@@ -846,7 +847,7 @@ typedef struct {
 	char name[32];
 	struct { uint32_t tid; int n; } *readers; int nreaders, readers_cap;   /* a reader-writer lock's readers and their counts (owner/count: the writer) */
 	uint8_t *ring; int cap, used, rpos;   /* a message pipe's bytes: a ring of the created size */
-	uint32_t func, common, notify_arg, notifier; int ncount;   /* a callback: its function and common argument; the notifications not yet delivered */
+	uint32_t func, common, notify_arg, notifier; int ncount; struct Obj *cb_next;   /* a callback: its function and common argument; the notifications not yet delivered */
 } Obj;
 static __thread pthread_cond_t *my_cv;
 static pthread_cond_t *wait_cv(void) { if (!my_cv) { my_cv = malloc(sizeof *my_cv); pthread_cond_init(my_cv, 0); } return my_cv; }
@@ -1452,7 +1453,9 @@ static uint32_t cb_notify(Obj *o, uint32_t notifier, uint32_t count, uint32_t ar
 }
 /* the calling thread's pending callbacks, run in creation order -> how many ran. The display's
  * vblank callbacks are brought up to date first (their notifications come from the vblank grid,
- * not a thread). */
+ * not a thread). Each thread keeps its own list: a scan of every object ever made (they stay allocated) at each CB wait
+ * took Street Fighter X Tekken, which makes objects all the time, from 60 fps to 5 within two minutes on a phone. */
+static void cb_own(Thread *t, Obj *o) { Obj **at = &t->cbs; while (*at) at = &(*at)->cb_next; __atomic_store_n(at, o, __ATOMIC_RELEASE); }
 static uint32_t run_callbacks(Cpu *c) {
 	if (in_callbacks) return 0;
 	Thread *t = SELF();
@@ -1460,9 +1463,9 @@ static uint32_t run_callbacks(Cpu *c) {
 	display_vblank_callbacks();
 	__atomic_store_n(&t->cb_pending, 0, __ATOMIC_RELEASE);
 	uint32_t ran = 0;
-	for (int i = 0; i < nobjs; i++) {
-		Obj *o = obj_at((uint32_t)i);
-		if (!o || o->kind != CALLBACK || o->deleted || o->owner != t->uid) continue;
+	for (Obj **at = &t->cbs, *o; (o = *at); ) {   /* (only this thread adds to its list or takes from it) */
+		if (o->deleted) { *at = o->cb_next; continue; }
+		at = &o->cb_next;
 		pthread_mutex_lock(&o->m);
 		int n = o->ncount; uint32_t arg = o->notify_arg, id = o->notifier;
 		o->ncount = 0; o->notifier = 0;
@@ -1592,7 +1595,8 @@ static void cb_call(Cpu *c, HleFn inner) {
 static void h_create_callback(Cpu *c) {   /* (name, attr, function, common): owned by the calling thread */
 	if (A1) { RET(E_ILLEGAL_ATTR); return; }
 	if (!A2) { RET(E_ILLEGAL_ADDR); return; }
-	Obj *o = new_obj(CALLBACK, A0, A1); o->owner = cur_tid; o->func = A2; o->common = A3; RET(o->uid);
+	Obj *o = new_obj(CALLBACK, A0, A1); o->owner = cur_tid; o->func = A2; o->common = A3;
+	cb_own(SELF(), o); RET(o->uid);
 }
 static void h_delete_callback(Cpu *c) { h_delete_uid(c, CALLBACK, E_UNKNOWN_CALLBACK_ID); }
 static void h_notify_callback(Cpu *c) { Obj *o = by_uid(A0, CALLBACK); RET(o ? cb_notify(o, cur_tid, 1, A1) : E_UNKNOWN_CALLBACK_ID); }   /* (uid, notifyArg) */

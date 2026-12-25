@@ -620,6 +620,9 @@ static void test_callbacks(void) {
 	CHECKEQ(call(h_check_callback, 0), 1); CHECKEQ((uint32_t)cb_calls, 1); CHECKEQ(cb_count, 2); CHECKEQ(cb_arg, 6); CHECKEQ(cb_common, 0x77); CHECKEQ(cb_tid, cur_tid);
 	CHECKEQ(call(h_callback_count, 1, mine), E_UNKNOWN_CALLBACK_ID);   /* deleted by its own return value */
 	cb_ret = 0;
+	/* the cost of a check doesn't grow with the objects the game has made and deleted (200,000 here; a scan of them took 5 s) */
+	for (int i = 0; i < 200000; i++) obj_delete(new_obj(SEMA, name, 0));
+	{ const uint64_t t0 = mono_us(); for (int i = 0; i < 5000; i++) call(h_check_callback, 0); CHECK(mono_us() - t0 < 500000); }
 	/* a CB wait that is satisfied at once still delivers pending callbacks first */
 	uint32_t mine2 = call(h_create_callback, 4, name, 0, 0x1018, 0x78);
 	CHECKEQ(call(h_notify_callback, 2, mine2, 9), 0); cb_calls = 0;
@@ -634,7 +637,7 @@ static void test_callbacks(void) {
 	CbJob d = { name, 0, 0 };
 	pthread_t td = go(cb_delayer, &d); while (!d.ready) nap(1); nap(20);
 	uint32_t dcb; { Thread *t = 0; for (int i = 0; i < nthreads; i++) if (threads[i].started && !threads[i].done && threads[i].wait_type == 2) t = &threads[i]; CHECK(t != 0);
-		Obj *o = new_obj(CALLBACK, name, 0); o->owner = t ? t->uid : 0; o->func = 0x1018; o->common = 0x79; dcb = o->uid; }   /* a callback owned by the delaying thread */
+		Obj *o = new_obj(CALLBACK, name, 0); o->owner = t ? t->uid : 0; o->func = 0x1018; o->common = 0x79; if (t) cb_own(t, o); dcb = o->uid; }   /* a callback owned by the delaying thread */
 	uint64_t t0 = guest_time_us(); cb_calls = 0;
 	CHECKEQ(call(h_notify_callback, 2, dcb, 3), 0); nap(30); CHECKEQ((uint32_t)cb_calls, 1); CHECKEQ(cb_common, 0x79); CHECK(!d.done);
 	pthread_join(td, 0); CHECKEQ(d.delay_result, 0); CHECK(d.t_end - t0 >= 140000);
@@ -646,7 +649,7 @@ static void test_callbacks(void) {
 	{ CbJob s = { name, 0, 0 }; s.delay_us = 15000;
 	  pthread_t ts = go(cb_delayer, &s); while (!s.ready) nap(1); nap(3);
 	  Thread *t = 0; for (int i = 0; i < nthreads; i++) if (threads[i].started && !threads[i].done && threads[i].wait_type == 2) t = &threads[i]; CHECK(t != 0);
-	  Obj *o = new_obj(CALLBACK, name, 0); o->owner = t ? t->uid : 0; o->func = 0x1018; o->common = 0x7b;
+	  Obj *o = new_obj(CALLBACK, name, 0); o->owner = t ? t->uid : 0; o->func = 0x1018; o->common = 0x7b; if (t) cb_own(t, o);
 	  uint64_t a = guest_time_us(); cb_calls = 0; CHECKEQ(call(h_notify_callback, 2, o->uid, 5), 0);
 	  while (!cb_calls && guest_time_us() - a < 50000) nap(1);
 	  CHECKEQ((uint32_t)cb_calls, 1); CHECKEQ(cb_common, 0x7b); CHECK(!s.done);   /* delivered within the delay */
@@ -661,7 +664,7 @@ static void test_callbacks(void) {
 	CbJob e = { name, 0, t3 };
 	pthread_t te = go(cb_end_waiter, &e); while (!e.ready) nap(1); nap(20);
 	uint32_t ecb; { Thread *t = 0; for (int i = 0; i < nthreads; i++) if (threads[i].started && !threads[i].done && threads[i].wait_type == 9) t = &threads[i]; CHECK(t != 0);
-		Obj *o = new_obj(CALLBACK, name, 0); o->owner = t ? t->uid : 0; o->func = 0x1018; o->common = 0x7a; ecb = o->uid; }
+		Obj *o = new_obj(CALLBACK, name, 0); o->owner = t ? t->uid : 0; o->func = 0x1018; o->common = 0x7a; if (t) cb_own(t, o); ecb = o->uid; }
 	cb_calls = 0; CHECKEQ(call(h_notify_callback, 2, ecb, 4), 0); nap(30); CHECKEQ((uint32_t)cb_calls, 1); CHECKEQ(cb_common, 0x7a); CHECK(!e.done);
 	CHECKEQ(call(h_signal_sema, 2, s2, 1), 0); pthread_join(te, 0); CHECKEQ(e.result, 0);
 }

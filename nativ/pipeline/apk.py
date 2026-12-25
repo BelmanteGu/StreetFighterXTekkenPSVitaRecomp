@@ -158,9 +158,14 @@ def data_id(app0, title):
 def write_data_zip(app0, out, title, did):
     """app0 as the zip SetupActivity unpacks: nativ-data.txt first (title, id), then app0/... stored (game files are
     mostly compressed already; storing keeps the export and the unpacking fast); zip64 for big games"""
+    head = f"title {title}\nid {did}\n"
+    try:   # (the same files' zip from an earlier export: gigabytes not written again)
+        with zipfile.ZipFile(out) as z:
+            if z.read("nativ-data.txt").decode() == head: return out
+    except (OSError, KeyError, zipfile.BadZipFile): pass
     tmp = out + ".part"
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-        z.writestr("nativ-data.txt", f"title {title}\nid {did}\n")
+        z.writestr("nativ-data.txt", head)
         for rel, _size in app0_files(app0): z.write(os.path.join(app0, rel), "app0/" + rel)
     os.replace(tmp, out)
     return out
