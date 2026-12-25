@@ -23,7 +23,7 @@ Touch controls, a launcher in the game's own look, achievements and cloud saves.
 
 > [!IMPORTANT]
 > **No game files are included.** This repository has no game code, data, sound or recompiled output; everything made from the game stays in git-ignored folders on your machine. You need **your own copy**, dumped from your own PS Vita.
-> An APK built from here contains your compiled game: it is for your own devices and must not be shared.
+> The APK has no game data either: it asks for your copy the first time. It does hold the game's program, recompiled.
 
 ## 📸 Screenshots
 
@@ -76,9 +76,11 @@ The library in `nativ/runtime/platform/android/stationz` is Station-Z's own clou
 
 ## 📲 Installing
 
-1. Get the APK from [Releases](../../releases/latest) and make the data `.zip` from your copy ([docs/BUILDING.md](docs/BUILDING.md)).
-2. Copy both to the phone and install the APK.
-3. Open the game, choose the `.zip` when it asks and wait for the import.
+1. Get the APK from [Releases](../../releases/latest) and install it.
+2. Copy your own PS Vita game to the phone as a `.7z`, `.vpk` or `.zip`.
+3. Open the app, tap **Choose the game file**, pick it and wait for the import (from seconds to some minutes; needed only once).
+
+The file can be a NoNpDrm dump as it is (the game's folder with `sce_sys/package/work.bin`, decrypted on the phone) or an already decrypted copy. It must be version 1.00 of `PCSE00005`; anything else is refused with the reason. Nothing is downloaded or sent.
 
 Saves live in `Android/data/io.github.belmantegu.sfxtvita/files/fs/savedata0`. Uninstalling the app deletes them.
 
@@ -94,7 +96,7 @@ runtime (C)
  ├─ SceCtrl, SceTouch                       ──► on-screen controls, gamepads
  └─ SceNpTrophy                             ──► achievements (export/conquistas.json)
 
-Android app (Java): launcher and in-game menu, import, Station-Z cloud
+Android app (Java): launcher and in-game menu, Station-Z cloud, and the import: .7z / .vpk / .zip ──► decrypt ──► app0
 ```
 
 | Folder | What's in it |
